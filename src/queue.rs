@@ -24,6 +24,8 @@ const READY_DIR: &str = "ready";
 const DB_FILENAME: &str = "queue.db";
 const WORKER_LOCK_FILENAME: &str = "worker.lock";
 const HANDOFF_LOCK_FILENAME: &str = "handoff.lock";
+const LAUNCH_LOCK_FILENAME: &str = "launch.lock";
+const FG_RECOVERY_LOCK_FILENAME: &str = "fg-recovery.lock";
 const FG_LOCK_PREFIX: &str = "fg-";
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -50,6 +52,11 @@ pub enum QueueError {
     },
     UnconfirmedCreation {
         job_id: String,
+    },
+    LineageConflict {
+        job_id: String,
+        root_job_id: String,
+        reason: String,
     },
     InvalidInput(String),
     WaitTimeout {
@@ -86,6 +93,14 @@ impl fmt::Display for QueueError {
                     "job {job_id} has unconfirmed video creation; verify platform state and use checked retry"
                 )
             }
+            Self::LineageConflict {
+                job_id,
+                root_job_id,
+                reason,
+            } => write!(
+                f,
+                "job {job_id} retry blocked in lineage {root_job_id}: {reason}"
+            ),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::WaitTimeout {
                 job_id,
@@ -520,6 +535,10 @@ pub struct RunningJob {
 }
 
 impl RunningJob {
+    /// Returns the initial job snapshot captured when execution started.
+    ///
+    /// Use [`RunningJob::current_job`] when you need durable updates written via
+    /// [`RunningJob::save`] or [`RunningJob::confirm_not_created`].
     pub fn job(&self) -> &Job {
         &self.initial_job
     }
@@ -528,6 +547,19 @@ impl RunningJob {
         &self.initial_job.id
     }
 
+    /// Reads the latest durable job record from SQLite.
+    pub fn current_job(&self) -> Result<Job> {
+        let conn = self.queue.open_conn()?;
+        load_job_conn(&conn, &self.initial_job.id)?
+            .ok_or_else(|| QueueError::JobNotFound(self.initial_job.id.clone()))
+    }
+
+    /// Persists progress, checkpoint, and creation state monotonically.
+    ///
+    /// Once `CreationState::Unconfirmed` or `CreationState::Known` is stored,
+    /// passing `CreationState::None` will not clear it; use
+    /// [`RunningJob::confirm_not_created`] to clear `Unconfirmed` after
+    /// explicitly confirming the platform did not create a video.
     pub fn save(
         &self,
         checkpoint: Option<Value>,
@@ -553,7 +585,7 @@ impl RunningJob {
             )));
         }
 
-        let next_creation = merge_creation(&existing.creation, creation);
+        let next_creation = merge_creation(&existing.creation, creation)?;
         let (creation_state, creation_id) = next_creation.as_db_parts()?;
         let now = now_rfc3339();
 
@@ -580,6 +612,46 @@ impl RunningJob {
         Ok(())
     }
 
+    /// Explicitly transitions `CreationState::Unconfirmed` back to `None`
+    /// after verifying with the platform that no video was created.
+    pub fn confirm_not_created(&self) -> Result<()> {
+        let mut conn = self.queue.open_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = load_job_tx(&tx, &self.initial_job.id)?
+            .ok_or_else(|| QueueError::JobNotFound(self.initial_job.id.clone()))?;
+        if existing.status != JobStatus::Running {
+            return Err(QueueError::InvalidInput(format!(
+                "job {} is not running (status: {})",
+                existing.id,
+                existing.status.as_str()
+            )));
+        }
+
+        match existing.creation {
+            CreationState::None => {
+                tx.commit()?;
+                Ok(())
+            }
+            CreationState::Unconfirmed => {
+                let now = now_rfc3339();
+                tx.execute(
+                    "UPDATE jobs
+                     SET creation_state = 'none',
+                         creation_id = NULL,
+                         updated_at = ?2
+                     WHERE id = ?1 AND status = 'running'",
+                    params![self.initial_job.id, now],
+                )?;
+                tx.commit()?;
+                Ok(())
+            }
+            CreationState::Known(id) => Err(QueueError::InvalidInput(format!(
+                "job {} already has known creation id {id}; cannot confirm not created",
+                existing.id
+            ))),
+        }
+    }
+
     pub fn cancel_requested(&self) -> Result<bool> {
         let conn = self.queue.open_conn()?;
         let requested: Option<i64> = conn
@@ -603,16 +675,33 @@ impl RunningJob {
     where
         F: FnOnce(&RunningJob) -> Result<JobOutcome>,
     {
-        let res = f(&self);
-        self.finished = true;
-        match res {
-            Ok(outcome) => {
-                let job = self.finalize(outcome)?;
-                self.release_foreground_lock();
-                Ok(job)
-            }
+        match f(&self) {
+            Ok(outcome) => match self.finalize(outcome) {
+                Ok(job) => {
+                    self.finished = true;
+                    self.release_foreground_lock();
+                    Ok(job)
+                }
+                Err(err) => {
+                    if self
+                        .finalize(JobOutcome::interrupted(Some(format!(
+                            "failed to finalize job outcome: {err}"
+                        ))))
+                        .is_ok()
+                    {
+                        self.finished = true;
+                    }
+                    self.release_foreground_lock();
+                    Err(err)
+                }
+            },
             Err(err) => {
-                let _ = self.finalize(JobOutcome::interrupted(Some(err.to_string())));
+                if self
+                    .finalize(JobOutcome::interrupted(Some(err.to_string())))
+                    .is_ok()
+                {
+                    self.finished = true;
+                }
                 self.release_foreground_lock();
                 Err(err)
             }
@@ -638,7 +727,7 @@ impl RunningJob {
         }
 
         let next_creation = match creation_update {
-            Some(c) => merge_creation(&existing.creation, c),
+            Some(c) => merge_creation(&existing.creation, c)?,
             None => existing.creation,
         };
         let (creation_state, creation_id) = next_creation.as_db_parts()?;
@@ -904,10 +993,24 @@ impl Queue {
         Ok(updated)
     }
 
+    /// Enqueues a retry for a retryable terminal job.
+    ///
+    /// Lineage rules enforced atomically:
+    /// 1. Target job must be `partial`, `failed`, `cancelled`, or `interrupted`.
+    /// 2. No job sharing `root_job_id` may be `queued`, `running`, or `succeeded`.
+    /// 3. Only the latest attempt (highest `seq`) in the lineage may be retried.
+    /// 4. An `unconfirmed` creation state requires [`Queue::retry_checked`]; any `known`
+    ///    creation ID recorded in the lineage is preserved across retries.
+    /// 5. `attempt` increments monotonically across `root_job_id`.
     pub fn retry(&self, job_id: &str) -> Result<Job> {
         self.retry_inner(job_id, None)
     }
 
+    /// Enqueues a retry after checking remote creation state with the platform.
+    ///
+    /// Enforces the same linear lineage rules as [`Queue::retry`], plus rejects
+    /// `CheckedCreation::NotCreated` or conflicting IDs once any job in the
+    /// lineage has recorded a `Known` creation ID.
     pub fn retry_checked(&self, job_id: &str, checked: CheckedCreation) -> Result<Job> {
         self.retry_inner(job_id, Some(checked))
     }
@@ -924,24 +1027,30 @@ impl Queue {
     ) -> Result<EnsureWorkerResult> {
         self.recover_crashed_foreground_jobs()?;
 
-        let _handoff_lock = self.acquire_handoff_lock()?;
+        // Serialize worker launches without holding handoff.lock across spawn/readiness polling,
+        // so child Queue::open / run_worker startup cannot deadlock waiting on handoff.lock.
+        let _launch_lock = self.acquire_launch_lock()?;
 
-        let worker_lock_file = self.open_worker_lock_file()?;
-        match worker_lock_file.try_lock() {
-            Err(TryLockError::WouldBlock) => {
-                drop(worker_lock_file);
-                if self.get_raw(job_id)?.is_none() {
-                    return Err(QueueError::JobNotFound(job_id.to_string()));
+        {
+            let _handoff_lock = self.acquire_handoff_lock()?;
+            let worker_lock_file = self.open_worker_lock_file()?;
+            match worker_lock_file.try_lock() {
+                Err(TryLockError::WouldBlock) => {
+                    drop(worker_lock_file);
+                    drop(_handoff_lock);
+                    if self.get_raw(job_id)?.is_none() {
+                        return Err(QueueError::JobNotFound(job_id.to_string()));
+                    }
+                    return Ok(EnsureWorkerResult {
+                        job_id: job_id.to_string(),
+                        status: WorkerStartStatus::AlreadyRunning,
+                    });
                 }
-                return Ok(EnsureWorkerResult {
-                    job_id: job_id.to_string(),
-                    status: WorkerStartStatus::AlreadyRunning,
-                });
-            }
-            Err(TryLockError::Error(err)) => return Err(err.into()),
-            Ok(()) => {
-                self.recover_crashed_background_jobs_locked()?;
-                drop(worker_lock_file);
+                Err(TryLockError::Error(err)) => return Err(err.into()),
+                Ok(()) => {
+                    self.recover_crashed_background_jobs_locked()?;
+                    drop(worker_lock_file);
+                }
             }
         }
 
@@ -979,7 +1088,9 @@ impl Queue {
         let deadline = Instant::now() + timeout;
         loop {
             if ready_path.exists() {
-                reap_in_background(child);
+                if child.try_wait()?.is_none() {
+                    reap_in_background(child);
+                }
                 return Ok(EnsureWorkerResult {
                     job_id: job.id,
                     status: WorkerStartStatus::Started,
@@ -1003,13 +1114,23 @@ impl Queue {
             let now = Instant::now();
             if now >= deadline {
                 if ready_path.exists() {
-                    reap_in_background(child);
+                    if child.try_wait()?.is_none() {
+                        reap_in_background(child);
+                    }
                     return Ok(EnsureWorkerResult {
                         job_id: job.id,
                         status: WorkerStartStatus::Started,
                     });
                 }
-                reap_in_background(child);
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(_handoff) = self.acquire_handoff_lock()
+                    && let Ok(wl) = self.open_worker_lock_file()
+                    && wl.try_lock().is_ok()
+                {
+                    let _ = self.recover_crashed_background_jobs_locked();
+                    drop(wl);
+                }
                 return Ok(EnsureWorkerResult {
                     job_id: job.id,
                     status: WorkerStartStatus::Idle {
@@ -1028,34 +1149,44 @@ impl Queue {
     where
         F: FnMut(&RunningJob) -> Result<JobOutcome>,
     {
-        let worker_lock = self.open_worker_lock_file()?;
-        match worker_lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                drop(worker_lock);
-                signal_ready_from_env();
-                return Ok(WorkerRunSummary {
-                    acquired_lock: false,
-                    jobs_processed: 0,
-                });
+        // Coordinate startup worker.lock probe with handoff.lock so a transient reader recovery
+        // probe is never mistaken for a live worker.
+        let mut worker_lock = {
+            let handoff_lock = self.acquire_handoff_lock()?;
+            let lock_file = self.open_worker_lock_file()?;
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    self.recover_crashed_background_jobs_locked()?;
+                    drop(handoff_lock);
+                    Some(lock_file)
+                }
+                Err(TryLockError::WouldBlock) => {
+                    drop(lock_file);
+                    drop(handoff_lock);
+                    signal_ready_from_env();
+                    return Ok(WorkerRunSummary {
+                        acquired_lock: false,
+                        jobs_processed: 0,
+                    });
+                }
+                Err(TryLockError::Error(err)) => return Err(err.into()),
             }
-            Err(TryLockError::Error(err)) => return Err(err.into()),
-        }
-
-        let mut worker_lock = Some(worker_lock);
-        self.recover_crashed_background_jobs_locked()?;
+        };
         signal_ready_from_env();
 
         let mut jobs_processed = 0usize;
         loop {
             if let Some(job) = self.claim_next_background_job()? {
+                let job_id = job.id.clone();
                 let running = RunningJob {
                     queue: self.clone(),
                     initial_job: job,
                     foreground_lock: None,
                     finished: false,
                 };
-                running.execute(|running_job| executor(running_job))?;
+                if let Err(err) = running.execute(|running_job| executor(running_job)) {
+                    let _ = self.mark_job_interrupted(&job_id, &err.to_string());
+                }
                 jobs_processed += 1;
                 continue;
             }
@@ -1090,23 +1221,82 @@ impl Queue {
             });
         }
 
+        let lineage = load_lineage_tx(&tx, &source.root_job_id)?;
+        for member in &lineage {
+            if member.status.is_active() {
+                return Err(QueueError::LineageConflict {
+                    job_id: source.id,
+                    root_job_id: source.root_job_id,
+                    reason: format!(
+                        "lineage already has active job {} ({})",
+                        member.id,
+                        member.status.as_str()
+                    ),
+                });
+            }
+            if member.status == JobStatus::Succeeded {
+                return Err(QueueError::LineageConflict {
+                    job_id: source.id,
+                    root_job_id: source.root_job_id,
+                    reason: format!("lineage already succeeded in job {}", member.id),
+                });
+            }
+        }
+
+        if let Some(latest) = lineage.last()
+            && latest.id != source.id
+        {
+            let reason = format!(
+                "job {} is superseded by latest attempt {}; retry {} instead",
+                source.id, latest.id, latest.id
+            );
+            return Err(QueueError::LineageConflict {
+                job_id: source.id,
+                root_job_id: source.root_job_id,
+                reason,
+            });
+        }
+
+        let mut lineage_known: Option<&str> = None;
+        for member in &lineage {
+            if let CreationState::Known(id) = &member.creation {
+                match lineage_known {
+                    Some(prev) if prev != id.as_str() => {
+                        return Err(QueueError::CorruptData(format!(
+                            "lineage {} contains conflicting known ids: {prev} vs {id}",
+                            source.root_job_id
+                        )));
+                    }
+                    None => lineage_known = Some(id.as_str()),
+                    _ => {}
+                }
+            }
+        }
+
         let (next_creation, next_checkpoint, next_progress) = match checked {
             None => match &source.creation {
-                CreationState::None => (CreationState::None, None, JobProgress::default()),
+                CreationState::Unconfirmed => {
+                    return Err(QueueError::UnconfirmedCreation { job_id: source.id });
+                }
                 CreationState::Known(video_id) => (
                     CreationState::Known(video_id.clone()),
                     source.checkpoint.clone(),
                     source.progress,
                 ),
-                CreationState::Unconfirmed => {
-                    return Err(QueueError::UnconfirmedCreation { job_id: source.id });
-                }
+                CreationState::None => match lineage_known {
+                    Some(video_id) => (
+                        CreationState::Known(video_id.to_string()),
+                        source.checkpoint.clone(),
+                        source.progress,
+                    ),
+                    None => (CreationState::None, None, JobProgress::default()),
+                },
             },
             Some(CheckedCreation::NotCreated) => {
-                if let CreationState::Known(existing_id) = &source.creation {
+                if let Some(existing_id) = lineage_known {
                     return Err(QueueError::InvalidInput(format!(
-                        "job {} already has known creation id {existing_id}; cannot retry as not_created",
-                        source.id
+                        "lineage {} already has known creation id {existing_id}; cannot retry as not_created",
+                        source.root_job_id
                     )));
                 }
                 (CreationState::None, None, JobProgress::default())
@@ -1114,20 +1304,24 @@ impl Queue {
             Some(CheckedCreation::Known(video_id)) => {
                 let candidate = CreationState::Known(video_id);
                 let _ = candidate.as_db_parts()?;
-                if let CreationState::Known(existing_id) = &source.creation
-                    && candidate.known_id() != Some(existing_id.as_str())
+                if let Some(existing_id) = lineage_known
+                    && candidate.known_id() != Some(existing_id)
                 {
                     return Err(QueueError::InvalidInput(format!(
-                        "job {} already has known creation id {existing_id}",
-                        source.id
+                        "lineage {} already has known creation id {existing_id}",
+                        source.root_job_id
                     )));
                 }
                 (candidate, source.checkpoint.clone(), source.progress)
             }
         };
 
-        let next_attempt = source
-            .attempt
+        let max_attempt = lineage
+            .iter()
+            .map(|member| member.attempt)
+            .max()
+            .unwrap_or(source.attempt);
+        let next_attempt = max_attempt
             .checked_add(1)
             .ok_or_else(|| QueueError::InvalidInput("attempt count overflow".to_string()))?;
         let new_id = generate_job_id();
@@ -1223,11 +1417,11 @@ impl Queue {
         }
 
         let mut has_bg = false;
-        let mut fg_ids = Vec::new();
-        for (id, mode) in active {
+        let mut has_fg_jobs = false;
+        for (_, mode) in active {
             match mode {
                 JobMode::Background => has_bg = true,
-                JobMode::Foreground => fg_ids.push(id),
+                JobMode::Foreground => has_fg_jobs = true,
             }
         }
 
@@ -1247,27 +1441,38 @@ impl Queue {
             drop(handoff_lock);
         }
 
-        if !fg_ids.is_empty() {
-            self.recover_crashed_foreground_ids(&fg_ids)?;
+        if has_fg_jobs {
+            self.recover_crashed_foreground_jobs_serialized()?;
         }
         Ok(())
     }
 
     fn recover_crashed_foreground_jobs(&self) -> Result<()> {
         let active = self.list_running_jobs_raw()?;
-        let fg_ids: Vec<String> = active
-            .into_iter()
-            .filter_map(|(id, mode)| (mode == JobMode::Foreground).then_some(id))
-            .collect();
-        if fg_ids.is_empty() {
+        let has_fg = active.iter().any(|(_, mode)| *mode == JobMode::Foreground);
+        if !has_fg {
             return Ok(());
         }
-        self.recover_crashed_foreground_ids(&fg_ids)
+        self.recover_crashed_foreground_jobs_serialized()
     }
 
-    fn recover_crashed_foreground_ids(&self, fg_ids: &[String]) -> Result<()> {
-        for job_id in fg_ids {
-            let lock_path = self.foreground_lock_path(job_id);
+    fn recover_crashed_foreground_jobs_serialized(&self) -> Result<()> {
+        let _fg_recovery_lock = self.acquire_fg_recovery_lock()?;
+        // Re-query while holding fg-recovery.lock so concurrent callers do not re-check
+        // already-recovered jobs or mistake another recovery pass's lock for a live process.
+        let active = self.list_running_jobs_raw()?;
+        for (job_id, mode) in active {
+            if mode == JobMode::Foreground {
+                self.probe_and_recover_foreground_job(&job_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_and_recover_foreground_job(&self, job_id: &str) -> Result<()> {
+        let lock_path = self.foreground_lock_path(job_id);
+        let max_attempts = if cfg!(windows) { 6 } else { 1 };
+        for attempt in 0..max_attempts {
             match OpenOptions::new().read(true).write(true).open(&lock_path) {
                 Ok(file) => match file.try_lock() {
                     Ok(()) => {
@@ -1277,14 +1482,29 @@ impl Queue {
                         )?;
                         drop(file);
                         let _ = fs::remove_file(&lock_path);
+                        return Ok(());
                     }
                     Err(TryLockError::WouldBlock) => {
                         drop(file);
+                        return Ok(());
                     }
                     Err(TryLockError::Error(err)) => return Err(err.into()),
                 },
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     self.mark_job_interrupted(job_id, "foreground job lock missing")?;
+                    return Ok(());
+                }
+                Err(err) if is_delete_pending_or_closing(&err) => {
+                    if let Some(job) = self.get_raw(job_id)?
+                        && !job.status.is_active()
+                    {
+                        return Ok(());
+                    }
+                    if attempt + 1 < max_attempts {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    return Err(err.into());
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -1360,17 +1580,15 @@ impl Queue {
     }
 
     fn open_conn_init(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.db_path)?;
-        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        let conn = self.open_conn()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(conn)
     }
 
     fn open_conn(&self) -> Result<Connection> {
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(conn)
     }
@@ -1381,6 +1599,18 @@ impl Queue {
 
     fn acquire_handoff_lock(&self) -> Result<File> {
         let file = open_persistent_lock_file(&self.locks_dir.join(HANDOFF_LOCK_FILENAME))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn acquire_launch_lock(&self) -> Result<File> {
+        let file = open_persistent_lock_file(&self.locks_dir.join(LAUNCH_LOCK_FILENAME))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn acquire_fg_recovery_lock(&self) -> Result<File> {
+        let file = open_persistent_lock_file(&self.locks_dir.join(FG_RECOVERY_LOCK_FILENAME))?;
         file.lock()?;
         Ok(file)
     }
@@ -1459,6 +1689,17 @@ fn load_job_tx(tx: &rusqlite::Transaction<'_>, job_id: &str) -> Result<Option<Jo
         .transpose()
 }
 
+fn load_lineage_tx(tx: &rusqlite::Transaction<'_>, root_job_id: &str) -> Result<Vec<Job>> {
+    let sql = format!("{SELECT_JOB_SQL} WHERE root_job_id = ?1 ORDER BY seq ASC");
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt.query_map(params![root_job_id], row_to_job)?;
+    let mut lineage = Vec::new();
+    for row in rows {
+        lineage.push(row??);
+    }
+    Ok(lineage)
+}
+
 fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Job>> {
     let seq: i64 = row.get(0)?;
     let id: String = row.get(1)?;
@@ -1531,17 +1772,46 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Job>> {
     })())
 }
 
-fn merge_creation(existing: &CreationState, incoming: CreationState) -> CreationState {
-    match existing {
-        // Once a platform video ID is recorded, never downgrade it to None or Unconfirmed.
-        CreationState::Known(existing_id) => match incoming {
-            CreationState::Known(new_id) => CreationState::Known(new_id),
-            CreationState::None | CreationState::Unconfirmed => {
-                CreationState::Known(existing_id.clone())
+fn merge_creation(existing: &CreationState, incoming: CreationState) -> Result<CreationState> {
+    let _ = incoming.as_db_parts()?;
+    match (existing, incoming) {
+        (CreationState::Known(existing_id), CreationState::Known(new_id)) => {
+            if new_id == *existing_id {
+                Ok(CreationState::Known(existing_id.clone()))
+            } else {
+                Err(QueueError::InvalidInput(format!(
+                    "conflicting creation id: existing {existing_id}, incoming {new_id}"
+                )))
             }
-        },
-        CreationState::None | CreationState::Unconfirmed => incoming,
+        }
+        // Once Known, never downgrade to None or Unconfirmed.
+        (CreationState::Known(existing_id), CreationState::None | CreationState::Unconfirmed) => {
+            Ok(CreationState::Known(existing_id.clone()))
+        }
+        // Once Unconfirmed, stale None saves must not downgrade it; use confirm_not_created().
+        (CreationState::Unconfirmed, CreationState::None | CreationState::Unconfirmed) => {
+            Ok(CreationState::Unconfirmed)
+        }
+        (CreationState::Unconfirmed, CreationState::Known(new_id)) => {
+            Ok(CreationState::Known(new_id))
+        }
+        (CreationState::None, next) => Ok(next),
     }
+}
+
+fn is_delete_pending_or_closing(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        ) {
+            return true;
+        }
+    }
+    err.kind() == io::ErrorKind::PermissionDenied
 }
 
 fn open_persistent_lock_file(path: &Path) -> Result<File> {
@@ -1732,4 +2002,35 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status
     ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_root_seq
     ON jobs(root_job_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_root_attempt
+    ON jobs(root_job_id, attempt);
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_conn_enforces_full_sync_wal_and_foreign_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let queue = Queue::open(dir.path()).expect("open queue");
+        let conn = queue.open_conn().expect("open_conn");
+
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .expect("query synchronous");
+        let fk_enabled: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .expect("query foreign_keys");
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .expect("query journal_mode");
+
+        assert_eq!(
+            sync_mode, 2,
+            "WAL synchronous=FULL maps to PRAGMA synchronous=2"
+        );
+        assert_eq!(fk_enabled, 1);
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    }
+}

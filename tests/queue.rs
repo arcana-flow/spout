@@ -176,6 +176,46 @@ fn helper_hang_without_ready() {
 }
 
 #[test]
+#[ignore = "child process helper that writes marker if it survives past timeout"]
+fn helper_hang_then_write_marker_and_run_worker() {
+    if !is_helper_mode() {
+        return;
+    }
+    let delay_ms: u64 = std::env::var("SPOUT_TEST_DELAY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    thread::sleep(Duration::from_millis(delay_ms));
+    let queue = Queue::open(helper_queue_dir()).expect("helper open queue");
+    if let Ok(marker) = std::env::var("SPOUT_TEST_MARKER_FILE") {
+        fs::write(marker, "ran").expect("write marker");
+    }
+    let _ = queue.run_worker(|_| Ok(JobOutcome::succeeded(None)));
+}
+
+#[test]
+#[ignore = "child process helper that delays startup before open/run_worker"]
+fn helper_delayed_start_worker() {
+    if !is_helper_mode() {
+        return;
+    }
+    let delay_ms: u64 = std::env::var("SPOUT_TEST_DELAY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    thread::sleep(Duration::from_millis(delay_ms));
+    let queue = Queue::open(helper_queue_dir()).expect("helper open queue");
+    let _ = queue.run_worker(|running| {
+        if running.job().payload.get("sleep_ms").is_some() {
+            thread::sleep(Duration::from_millis(
+                running.job().payload["sleep_ms"].as_u64().unwrap_or(0),
+            ));
+        }
+        Ok(JobOutcome::succeeded(Some(json!({ "ok": true }))))
+    });
+}
+
+#[test]
 fn enqueue_list_and_serial_submission_order() {
     let (_dir, queue) = temp_queue();
     let j1 = queue
@@ -370,15 +410,7 @@ fn ensure_worker_detaches_reports_readiness_and_enforces_singleton() {
         assert_ne!(child_sid, parent_sid, "worker must run in new session");
     }
 
-    // After worker exits on empty queue, AlreadyFinished is reported if nothing queued,
-    // and next queued job starts a fresh worker.
-    let mut cmd_done = helper_command("helper_exit_early", dir.path(), &[]);
-    let res_done = queue
-        .ensure_worker(&j2.id, &mut cmd_done)
-        .expect("ensure already finished");
-    assert_eq!(res_done.status, WorkerStartStatus::AlreadyFinished);
-
-    // Wait briefly for previous worker to release worker.lock upon exit.
+    // Wait for previous worker to release worker.lock upon exit before checking AlreadyFinished.
     assert!(wait_until(Duration::from_secs(3), || {
         let lock = fs::OpenOptions::new()
             .read(true)
@@ -387,6 +419,14 @@ fn ensure_worker_detaches_reports_readiness_and_enforces_singleton() {
             .unwrap();
         lock.try_lock().is_ok()
     }));
+
+    // After worker exits on empty queue, AlreadyFinished is reported if nothing queued,
+    // and next queued job starts a fresh worker.
+    let mut cmd_done = helper_command("helper_exit_early", dir.path(), &[]);
+    let res_done = queue
+        .ensure_worker(&j2.id, &mut cmd_done)
+        .expect("ensure already finished");
+    assert_eq!(res_done.status, WorkerStartStatus::AlreadyFinished);
 
     let j3 = queue.enqueue(json!({ "n": 3 })).expect("j3");
     let mut cmd3 = helper_command(
@@ -650,6 +690,16 @@ fn retry_checked_retry_and_lineage() {
         })
         .expect("partial j2");
 
+    // Contradicting known ID via retry_checked must fail BEFORE queuing j3.
+    assert!(matches!(
+        queue.retry_checked(&j2.id, CheckedCreation::NotCreated),
+        Err(QueueError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        queue.retry_checked(&j2.id, CheckedCreation::Known("other_id".to_string())),
+        Err(QueueError::InvalidInput(_))
+    ));
+
     let j3 = queue.retry(&j2.id).expect("retry j2");
     assert_eq!(j3.retry_of.as_deref(), Some(j2.id.as_str()));
     assert_eq!(j3.root_job_id, j1.id);
@@ -662,14 +712,10 @@ fn retry_checked_retry_and_lineage() {
     assert_eq!(j3.progress.acknowledged_bytes, 500);
     assert_eq!(j3.progress.total_bytes, Some(500));
 
-    // Contradicting known ID via retry_checked must fail.
+    // Retrying j2 again once j3 is queued must return LineageConflict.
     assert!(matches!(
-        queue.retry_checked(&j2.id, CheckedCreation::NotCreated),
-        Err(QueueError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        queue.retry_checked(&j2.id, CheckedCreation::Known("other_id".to_string())),
-        Err(QueueError::InvalidInput(_))
+        queue.retry(&j2.id),
+        Err(QueueError::LineageConflict { .. })
     ));
 
     queue
@@ -728,11 +774,34 @@ fn retry_checked_retry_and_lineage() {
         Some(json!({ "phase": "finalize" }))
     );
 
+    // Second retry while checked_known is active/in lineage must be rejected.
+    assert!(matches!(
+        queue.retry_checked(&fg_id, CheckedCreation::NotCreated),
+        Err(QueueError::LineageConflict { .. })
+    ));
+
+    // Separate unconfirmed job proved not created starts fresh.
+    let fg_none = queue
+        .start_foreground(json!({ "title": "fg_none" }))
+        .expect("start_foreground 2");
+    let fg_none_id = fg_none.id().to_string();
+    fg_none
+        .execute(|running| {
+            running.save(
+                Some(json!({ "phase": "init" })),
+                256,
+                Some(1024),
+                CreationState::Unconfirmed,
+            )?;
+            Ok(JobOutcome::failed("timeout before creation"))
+        })
+        .expect("execute fg_none");
     let checked_none = queue
-        .retry_checked(&fg_id, CheckedCreation::NotCreated)
+        .retry_checked(&fg_none_id, CheckedCreation::NotCreated)
         .expect("retry_checked not_created");
     assert_eq!(checked_none.creation, CreationState::None);
     assert_eq!(checked_none.checkpoint, None);
+    assert_eq!(checked_none.progress.acknowledged_bytes, 0);
 }
 
 #[test]
@@ -753,7 +822,7 @@ fn wait_returns_terminal_and_times_out() {
 
     let q_clone = queue.clone();
     let worker = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(30));
         q_clone
             .run_worker(|_| Ok(JobOutcome::succeeded(Some(json!({ "ok": 1 })))))
             .expect("worker");
@@ -782,14 +851,22 @@ fn running_job_drop_and_panic_mark_interrupted_and_non_downgrade_known() {
         CreationState::Unconfirmed,
     )
     .expect("save unconfirmed");
-    // Unconfirmed -> None is allowed.
+    // Stale None save must NOT downgrade Unconfirmed.
     fg1.save(
         Some(json!({ "chunk": 1 })),
         10,
         Some(20),
         CreationState::None,
     )
-    .expect("clear unconfirmed to none");
+    .expect("stale none ignored");
+    assert_eq!(
+        fg1.current_job().unwrap().creation,
+        CreationState::Unconfirmed
+    );
+    // Intentional confirm_not_created transitions Unconfirmed -> None.
+    fg1.confirm_not_created()
+        .expect("intentional confirm_not_created");
+    assert_eq!(fg1.current_job().unwrap().creation, CreationState::None);
     // Known cannot be downgraded to None or Unconfirmed.
     fg1.save(
         Some(json!({ "chunk": 2 })),
@@ -829,4 +906,419 @@ fn running_job_drop_and_panic_mark_interrupted_and_non_downgrade_known() {
     let got2 = queue.get(&fg2_id).unwrap().unwrap();
     assert_eq!(got2.status, JobStatus::Interrupted);
     assert!(!dir.path().join(format!("locks/fg-{fg2_id}.lock")).exists());
+}
+
+#[test]
+fn worker_continues_draining_after_executor_and_finalize_errors() {
+    let (_dir, queue) = temp_queue();
+    let j1 = queue.enqueue(json!({ "case": "exec_err" })).expect("j1");
+    let j2 = queue
+        .enqueue(json!({ "case": "finalize_err" }))
+        .expect("j2");
+    let j3 = queue.enqueue(json!({ "case": "ok" })).expect("j3");
+
+    let summary = queue
+        .run_worker(|running| {
+            let case = running.job().payload["case"].as_str().unwrap();
+            match case {
+                "exec_err" => Err(QueueError::InvalidInput(
+                    "simulated upload io failure".into(),
+                )),
+                "finalize_err" => Ok(JobOutcome::succeeded(None)
+                    .with_creation(CreationState::Known("   ".to_string()))),
+                "ok" => Ok(JobOutcome::succeeded(Some(json!({ "ok": true })))),
+                other => panic!("unexpected case: {other}"),
+            }
+        })
+        .expect("run_worker must drain all jobs despite per-job errors");
+
+    assert!(summary.acquired_lock);
+    assert_eq!(summary.jobs_processed, 3);
+
+    let r1 = queue.get(&j1.id).unwrap().unwrap();
+    assert_eq!(r1.status, JobStatus::Interrupted);
+    assert!(r1.error.as_deref().unwrap().contains("simulated upload"));
+
+    let r2 = queue.get(&j2.id).unwrap().unwrap();
+    assert_eq!(r2.status, JobStatus::Interrupted);
+    assert!(
+        r2.error
+            .as_deref()
+            .unwrap()
+            .contains("failed to finalize job outcome")
+    );
+
+    let r3 = queue.get(&j3.id).unwrap().unwrap();
+    assert_eq!(r3.status, JobStatus::Succeeded);
+}
+
+#[test]
+fn foreground_execute_finalize_error_marks_interrupted_and_cleans_lock() {
+    let (dir, queue) = temp_queue();
+    let fg = queue
+        .start_foreground(json!({ "case": "fg_fin_err" }))
+        .expect("fg");
+    let fg_id = fg.id().to_string();
+
+    let err = fg
+        .execute(|_| {
+            Ok(JobOutcome::succeeded(None).with_creation(CreationState::Known("".to_string())))
+        })
+        .expect_err("invalid outcome creation id should fail execute");
+    assert!(matches!(err, QueueError::InvalidInput(_)));
+
+    assert!(!dir.path().join(format!("locks/fg-{fg_id}.lock")).exists());
+    let stored = queue.get(&fg_id).unwrap().unwrap();
+    assert_eq!(stored.status, JobStatus::Interrupted);
+    assert!(
+        stored
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("failed to finalize job outcome")
+    );
+}
+
+#[test]
+fn ensure_worker_does_not_deadlock_with_concurrent_open_and_running_worker() {
+    let (dir, queue) = temp_queue();
+
+    // Seed a crashed background job first so child Queue::open() inside ensure_worker sees
+    // background activity while a running worker / readers contend concurrently.
+    let slow_job = queue.enqueue(json!({ "sleep_ms": 120 })).expect("slow_job");
+    let second_job = queue.enqueue(json!({ "sleep_ms": 0 })).expect("second_job");
+
+    let q_reader = queue.clone();
+    let reader_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_stop_flag = Arc::clone(&reader_stop);
+    let reader = thread::spawn(move || {
+        while !reader_stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let reopened = Queue::open(q_reader.dir()).expect("reopen");
+            let _ = reopened.list().expect("list");
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let mut cmd = helper_command(
+        "helper_delayed_start_worker",
+        dir.path(),
+        &[("SPOUT_TEST_DELAY_MS", "40")],
+    );
+    let started = Instant::now();
+    let res = queue
+        .ensure_worker_with_timeout(&slow_job.id, &mut cmd, Duration::from_secs(3))
+        .expect("ensure_worker");
+    assert_eq!(res.status, WorkerStartStatus::Started);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "startup should not stall on handoff deadlock"
+    );
+
+    let done1 = queue
+        .wait(&slow_job.id, Some(Duration::from_secs(5)))
+        .expect("wait slow_job");
+    let done2 = queue
+        .wait(&second_job.id, Some(Duration::from_secs(5)))
+        .expect("wait second_job");
+    reader_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reader.join().expect("join reader");
+
+    assert_eq!(done1.status, JobStatus::Succeeded);
+    assert_eq!(done2.status, JobStatus::Succeeded);
+}
+
+#[test]
+fn ensure_worker_timeout_terminates_child_and_leaves_no_ready_file() {
+    let (dir, queue) = temp_queue();
+    let job = queue.enqueue(json!({ "timeout": true })).expect("enqueue");
+    let marker = dir.path().join("timeout-marker.txt");
+
+    let mut cmd = helper_command(
+        "helper_hang_then_write_marker_and_run_worker",
+        dir.path(),
+        &[
+            ("SPOUT_TEST_DELAY_MS", "350"),
+            ("SPOUT_TEST_MARKER_FILE", marker.to_str().unwrap()),
+        ],
+    );
+    let res = queue
+        .ensure_worker_with_timeout(&job.id, &mut cmd, Duration::from_millis(70))
+        .expect("timeout returns Ok(Idle)");
+    assert!(res.is_idle());
+
+    // Wait past the child's configured delay to confirm it was actually terminated and did not
+    // execute the job or drop an orphaned ready flag later.
+    thread::sleep(Duration::from_millis(450));
+    assert!(!marker.exists(), "timed-out child must not survive and run");
+    assert_eq!(
+        queue.get(&job.id).unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    let ready_entries: Vec<_> = fs::read_dir(dir.path().join("ready"))
+        .expect("read ready dir")
+        .collect();
+    assert!(ready_entries.is_empty(), "ready dir must stay clean");
+}
+
+#[test]
+fn run_worker_does_not_mistake_recovery_lock_for_live_worker() {
+    let (dir, queue) = temp_queue();
+
+    // Seed a queued job and simulate a reader transiently holding handoff.lock + worker.lock
+    // for crash recovery right as a worker starts up.
+    let job = queue
+        .enqueue(json!({ "race": "recovery" }))
+        .expect("enqueue");
+
+    let handoff_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join("locks/handoff.lock"))
+        .unwrap();
+    let worker_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join("locks/worker.lock"))
+        .unwrap();
+    handoff_file.lock().unwrap();
+    worker_lock.try_lock().unwrap();
+
+    let q_worker = queue.clone();
+    let worker_handle = thread::spawn(move || {
+        q_worker
+            .run_worker(|running| {
+                assert_eq!(running.id(), job.id);
+                Ok(JobOutcome::succeeded(Some(
+                    json!({ "recovered_race": true }),
+                )))
+            })
+            .expect("run_worker")
+    });
+
+    // Hold transient recovery lock briefly, then release it cleanly.
+    thread::sleep(Duration::from_millis(60));
+    drop(worker_lock);
+    drop(handoff_file);
+
+    let summary = worker_handle.join().expect("join worker");
+    assert!(
+        summary.acquired_lock,
+        "worker must wait on handoff.lock and acquire worker.lock rather than falsely exiting"
+    );
+    assert_eq!(summary.jobs_processed, 1);
+}
+
+#[test]
+fn creation_state_monotonic_stable_known_id_and_confirm_not_created() {
+    let (_dir, queue) = temp_queue();
+    let fg = queue
+        .start_foreground(json!({ "test": "monotonic" }))
+        .expect("fg");
+
+    // 1. None -> Unconfirmed -> stale None ignored -> confirm_not_created -> None.
+    fg.save(None, 10, Some(100), CreationState::Unconfirmed)
+        .expect("save unconfirmed");
+    assert_eq!(fg.job().creation, CreationState::None); // initial snapshot unchanged
+    assert_eq!(
+        fg.current_job().unwrap().creation,
+        CreationState::Unconfirmed
+    );
+
+    fg.save(Some(json!({ "p": 1 })), 20, Some(100), CreationState::None)
+        .expect("stale none must not downgrade unconfirmed");
+    assert_eq!(
+        fg.current_job().unwrap().creation,
+        CreationState::Unconfirmed
+    );
+
+    fg.confirm_not_created().expect("confirm_not_created");
+    assert_eq!(fg.current_job().unwrap().creation, CreationState::None);
+
+    // 2. Known id cannot be changed to another Known id or downgraded.
+    fg.save(
+        Some(json!({ "p": 2 })),
+        50,
+        Some(100),
+        CreationState::Known("vid_A".to_string()),
+    )
+    .expect("save known vid_A");
+    assert!(matches!(
+        fg.save(
+            None,
+            60,
+            Some(100),
+            CreationState::Known("vid_B".to_string())
+        ),
+        Err(QueueError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        fg.confirm_not_created(),
+        Err(QueueError::InvalidInput(_))
+    ));
+
+    let done = fg
+        .execute(|_| {
+            Ok(
+                JobOutcome::succeeded(None)
+                    .with_creation(CreationState::Known("vid_A".to_string())),
+            )
+        })
+        .expect("execute ok");
+    assert_eq!(done.creation, CreationState::Known("vid_A".to_string()));
+}
+
+#[test]
+fn retry_lineage_rules_and_concurrent_retry_safety() {
+    let (_dir, queue) = temp_queue();
+
+    // 1. Failed J1 -> retry J2 (Queued). Retrying J1 again while J2 is active must fail.
+    let j1 = queue.enqueue(json!({ "name": "lineage" })).expect("j1");
+    queue
+        .run_worker(|_| Ok(JobOutcome::failed("err1")))
+        .expect("fail j1");
+    let j2 = queue.retry(&j1.id).expect("retry j1 -> j2");
+    assert_eq!(j2.attempt, 2);
+    assert!(matches!(
+        queue.retry(&j1.id),
+        Err(QueueError::LineageConflict { .. })
+    ));
+
+    // 2. J2 fails with Known("vid_1") -> retrying superseded J1 must fail, must retry J2.
+    queue
+        .run_worker(|running| {
+            running.save(
+                Some(json!({ "step": "thumb" })),
+                100,
+                Some(100),
+                CreationState::Known("vid_1".to_string()),
+            )?;
+            Ok(JobOutcome::failed("thumb error"))
+        })
+        .expect("fail j2");
+    assert!(matches!(
+        queue.retry(&j1.id),
+        Err(QueueError::LineageConflict { .. })
+    ));
+
+    // 3. Concurrent retry storm on J2: exactly 1 succeeds, others get LineageConflict,
+    //    and attempt numbers are strictly monotonic/unique.
+    let n_threads = 8;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::new();
+    for _ in 0..n_threads {
+        let q = queue.clone();
+        let id = j2.id.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            q.retry(&id)
+        }));
+    }
+
+    let mut successes = Vec::new();
+    let mut conflicts = 0usize;
+    for h in handles {
+        match h.join().expect("join") {
+            Ok(job) => successes.push(job),
+            Err(QueueError::LineageConflict { .. }) => conflicts += 1,
+            Err(other) => panic!("unexpected concurrent retry error: {other:?}"),
+        }
+    }
+    assert_eq!(successes.len(), 1);
+    assert_eq!(conflicts, n_threads - 1);
+    let j3 = &successes[0];
+    assert_eq!(j3.attempt, 3);
+    assert_eq!(j3.creation, CreationState::Known("vid_1".to_string()));
+
+    // 4. J3 succeeds -> any further retry on J2 or J3 fails.
+    queue
+        .run_worker(|_| Ok(JobOutcome::succeeded(None)))
+        .expect("succeed j3");
+    assert!(matches!(
+        queue.retry(&j2.id),
+        Err(QueueError::LineageConflict { .. })
+    ));
+    assert!(matches!(
+        queue.retry(&j3.id),
+        Err(QueueError::NotRetryable {
+            status: JobStatus::Succeeded,
+            ..
+        })
+    ));
+
+    let lineage = queue.retry_lineage(&j1.id).expect("lineage");
+    let attempts: Vec<u32> = lineage.iter().map(|j| j.attempt).collect();
+    assert_eq!(attempts, vec![1, 2, 3]);
+}
+
+#[test]
+fn concurrent_foreground_recovery_never_misclassifies_dead_job() {
+    let (dir, queue) = temp_queue();
+    let marker = dir.path().join("fg-storm-marker.txt");
+    let mut fg_cmd = helper_command(
+        "helper_foreground_park",
+        dir.path(),
+        &[("SPOUT_TEST_MARKER_FILE", marker.to_str().unwrap())],
+    );
+    let mut fg_child = fg_cmd.spawn().expect("spawn fg child");
+    assert!(wait_until(Duration::from_secs(5), || marker.exists()));
+    let fg_id = fs::read_to_string(&marker).expect("read fg id");
+
+    fg_child.kill().expect("kill fg child");
+    let _ = fg_child.wait();
+
+    // Barrier storm of concurrent get / list / retry / cancel immediately after death:
+    // none may see Running, retry must never get NotRetryable{Running}, cancel must get NotCancellable.
+    let threads = 8;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for idx in 0..threads {
+        let q = queue.clone();
+        let id = fg_id.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> bool {
+            b.wait();
+            match idx % 4 {
+                0 => {
+                    let job = q.get(&id).expect("get").expect("exists");
+                    assert_eq!(job.status, JobStatus::Interrupted);
+                    false
+                }
+                1 => {
+                    let jobs = q.list().expect("list");
+                    let found = jobs.into_iter().find(|j| j.id == id).expect("in list");
+                    assert_eq!(found.status, JobStatus::Interrupted);
+                    false
+                }
+                2 => match q.retry(&id) {
+                    Ok(_) => true,
+                    Err(QueueError::LineageConflict { .. }) => false,
+                    Err(other) => {
+                        panic!("unexpected retry result during recovery storm: {other:?}")
+                    }
+                },
+                _ => {
+                    let res = q.cancel(&id);
+                    assert!(matches!(
+                        res,
+                        Err(QueueError::NotCancellable {
+                            status: JobStatus::Interrupted,
+                            ..
+                        })
+                    ));
+                    false
+                }
+            }
+        }));
+    }
+
+    let retried_count: usize = handles
+        .into_iter()
+        .map(|h| usize::from(h.join().expect("join")))
+        .sum();
+    assert_eq!(retried_count, 1);
 }
