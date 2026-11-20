@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify version and main ancestry
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "spout") | .version')
+          if [[ "v$VERSION" != "$TAG" ]]; then
+            echo "Tag $TAG does not match Spout version $VERSION." >&2
+            exit 1
+          fi
+          COMMIT=$(git rev-parse --verify "${EVENT_SHA}^{commit}")
+          TAG_COMMIT=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          if [[ "$TAG_COMMIT" != "$COMMIT" ]]; then
+            echo "Tag $TAG no longer points at $COMMIT." >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: Release CI
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.validate.outputs.commit }}
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keep the Linux binary compatible with the Ubuntu 22.04 glibc baseline.
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x86_64, binary: spout, extension: tar.gz}
+          - {os: macos-15-intel, target: x86_64-apple-darwin, platform: macos-x86_64, binary: spout, extension: tar.gz}
+          - {os: macos-15, target: aarch64-apple-darwin, platform: macos-aarch64, binary: spout, extension: tar.gz}
+          - {os: windows-2022, target: x86_64-pc-windows-msvc, platform: windows-x86_64, binary: spout.exe, extension: zip}
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARY: ${{ matrix.binary }}
+      TAG: ${{ github.ref_name }}
+      ARCHIVE: spout-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build and smoke-test
+        shell: bash
+        run: |
+          cargo build --locked --release --target "$TARGET" --bin spout
+          bin="./target/$TARGET/release/$BINARY"
+          version=$("$bin" --version)
+          [[ "${version%$'\r'}" == "spout ${TAG#v}" ]]
+          help=$("$bin" --help)
+          grep -qF 'Usage: spout' <<< "$help"
+      - name: Package Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/$ARCHIVE" -C "target/$TARGET/release" "$BINARY"
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive -LiteralPath "target/$env:TARGET/release/$env:BINARY" -DestinationPath "dist/$env:ARCHIVE" -Force
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spout-${{ matrix.platform }}
+          path: dist/${{ env.ARCHIVE }}
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, ci, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: spout-*
+          path: dist
+          merge-multiple: true
+      - name: Verify assets and publish
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          EXPECTED_COMMIT: ${{ needs.validate.outputs.commit }}
+        run: |
+          verify_tag() {
+            local tag_ref="refs/tags/$TAG" refs commit
+            refs=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              ls-remote --exit-code "${GITHUB_SERVER_URL}/${GH_REPO}.git" "$tag_ref" "${tag_ref}^{}")
+            commit=$(awk -v ref="$tag_ref" '
+              $2 == ref { direct = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END { print peeled ? peeled : direct }
+            ' <<< "$refs")
+            if [[ "$commit" != "$EXPECTED_COMMIT" ]]; then
+              echo "Tag $TAG no longer points at $EXPECTED_COMMIT." >&2
+              return 1
+            fi
+          }
+
+          verify_tag
+          assets=(
+            "spout-$TAG-linux-x86_64.tar.gz"
+            "spout-$TAG-macos-x86_64.tar.gz"
+            "spout-$TAG-macos-aarch64.tar.gz"
+            "spout-$TAG-windows-x86_64.zip"
+          )
+          sha256sum "${assets[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          assets+=(SHA256SUMS)
+
+          # List releases so a successful lookup includes drafts and API errors stop the job.
+          release_state=$(gh api --paginate --slurp "repos/$GH_REPO/releases" |
+            jq -r --arg tag "$TAG" '
+              [.[][] | select(.tag_name == $tag) | .draft] |
+              if length == 0 then "missing"
+              elif length == 1 and (.[0] | type) == "boolean" then .[0]
+              else error("Invalid or duplicate release state for " + $tag)
+              end
+            ')
+          case "$release_state" in
+            false)
+              echo "Release $TAG is already published."
+              exit 0
+              ;;
+            true)
+              gh release upload "$TAG" "${assets[@]}" --clobber
+              ;;
+            missing)
+              gh release create "$TAG" "${assets[@]}" --draft --verify-tag --generate-notes \
+                --target "$EXPECTED_COMMIT" --title "$TAG"
+              ;;
+            *)
+              echo "Unexpected release state for $TAG." >&2
+              exit 1
+              ;;
+          esac
+          verify_tag
+          gh release edit "$TAG" --draft=false --verify-tag
