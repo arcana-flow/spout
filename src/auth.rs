@@ -2778,12 +2778,26 @@ mod tests {
         };
         #[cfg(windows)]
         let cmd = {
+            let script = Path::new(&stop_file).with_file_name("ready-worker.ps1");
+            fs::write(
+                &script,
+                r#"Write-Output '{"authorization_url":"http://127.0.0.1:1/auth?state=s"}'
+[Console]::Error.WriteLine('worker stderr noise')
+for ($i = 0; $i -lt 100 -and !(Test-Path -LiteralPath $env:SPOUT_TEST_STOP_FILE); $i++) {
+    Start-Sleep -Milliseconds 50
+}
+"#,
+            )
+            .unwrap();
             let mut c = Command::new("powershell");
             c.args([
                 "-NoProfile",
-                "-Command",
-                r#"Write-Output '{"authorization_url":"http://127.0.0.1:1/auth?state=s"}'; [Console]::Error.WriteLine('worker stderr noise'); for ($i=0; $i -lt 100 -and !(Test-Path $env:SPOUT_TEST_STOP_FILE); $i++) { Start-Sleep -Milliseconds 50 }"#,
-            ]);
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(script);
             c.env("SPOUT_TEST_STOP_FILE", &stop_file);
             c
         };
