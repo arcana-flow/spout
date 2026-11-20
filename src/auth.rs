@@ -2611,6 +2611,8 @@ mod tests {
         );
     }
 
+    // The real auth login subprocess is exercised on every platform in tests/runtime.rs.
+    #[cfg(unix)]
     #[test]
     fn spawn_detached_returns_ready_url_without_leaking_stderr_and_handles_errors() {
         let dir = temp_dir("detached-stderr");
@@ -2645,7 +2647,6 @@ mod tests {
         assert!(stdout.contains("READY_URL=http://127.0.0.1:1/auth?state=s"));
 
         // Pre-ready error payload must surface cleanly.
-        #[cfg(unix)]
         {
             let mut err_cmd = Command::new("sh");
             err_cmd
@@ -2763,41 +2764,16 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore]
     fn detached_parent_no_stderr_hang_helper() {
         let stop_file = env::var("SPOUT_TEST_STOP_FILE").unwrap();
-        #[cfg(unix)]
         let cmd = {
             let mut c = Command::new("sh");
             c.arg("-c").arg(
                 r#"printf '{"authorization_url":"http://127.0.0.1:1/auth?state=s"}\n'; echo "worker stderr noise" >&2; i=0; while [ $i -lt 100 ] && [ ! -f "$SPOUT_TEST_STOP_FILE" ]; do sleep 0.05; i=$((i+1)); done"#,
             );
-            c.env("SPOUT_TEST_STOP_FILE", &stop_file);
-            c
-        };
-        #[cfg(windows)]
-        let cmd = {
-            let script = Path::new(&stop_file).with_file_name("ready-worker.ps1");
-            fs::write(
-                &script,
-                r#"Write-Output '{"authorization_url":"http://127.0.0.1:1/auth?state=s"}'
-[Console]::Error.WriteLine('worker stderr noise')
-for ($i = 0; $i -lt 100 -and !(Test-Path -LiteralPath $env:SPOUT_TEST_STOP_FILE); $i++) {
-    Start-Sleep -Milliseconds 50
-}
-"#,
-            )
-            .unwrap();
-            let mut c = Command::new("powershell");
-            c.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(script);
             c.env("SPOUT_TEST_STOP_FILE", &stop_file);
             c
         };
