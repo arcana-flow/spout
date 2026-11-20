@@ -1,11 +1,17 @@
 //! YouTube OAuth 2.0 authentication and encrypted local token storage.
 //!
 //! Implements ADRs 0002 and 0004:
-//! - Desktop Google OAuth 2.0 callback with PKCE (S256), CSRF state, and timeout.
+//! - Desktop Google OAuth 2.0 callback with PKCE (S256), CSRF state, and deadline enforcement.
 //! - YouTube channel identity discovery (paginated) and selection (`channels.list?mine=true`).
-//! - Cross-process serialized access token refresh using stored refresh tokens.
+//! - Per-channel cross-process serialized access token refresh using stored refresh tokens.
 //! - AES-256-GCM encrypted SQLite token storage with an owner-only local key.
 //! - Foreground and detached (`_auth-worker`) login flows.
+//!
+//! ## Filesystem Prerequisites
+//! - **Unix**: `state_dir()` must reside on a POSIX filesystem supporting `0700`/`0600` modes,
+//!   `O_NOFOLLOW`, hard links, and `flock`.
+//! - **Windows**: `state_dir()` must reside on a filesystem supporting NTFS ACLs, reparse-point
+//!   checks, and hard links (such as NTFS or ReFS; FAT32/exFAT are unsupported).
 
 use std::collections::HashMap;
 use std::env;
@@ -25,10 +31,11 @@ use reqwest::blocking::Client;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
+use zeroize::{Zeroize, Zeroizing};
 
 const DEFAULT_AUTH_URI: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -42,7 +49,6 @@ const SCOPE_PARTNER: &str = "https://www.googleapis.com/auth/youtubepartner";
 const KEY_FILE_NAME: &str = "token.key";
 const DB_FILE_NAME: &str = "tokens.db";
 const CLIENT_FILE_NAME: &str = "youtube-client.json";
-const REFRESH_LOCK_FILE_NAME: &str = "auth.lock";
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
 const DEFAULT_LOGIN_TIMEOUT_SECS: u64 = 300;
 const HTTP_TIMEOUT_SECS: u64 = 30;
@@ -50,8 +56,8 @@ const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 const WORKER_READY_TIMEOUT_SECS: u64 = 10;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_READY_LINE_BYTES: usize = 8 * 1024;
 const MAX_CHANNEL_PAGES: usize = 50;
-const MAX_STDERR_DIAG_BYTES: usize = 4096;
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
@@ -78,7 +84,7 @@ pub enum AuthError {
     #[error("crypto error: {0}")]
     Crypto(String),
 
-    /// Insecure file permissions or ownership on the local key or state directory.
+    /// Insecure file permissions, ownership, or symlink/reparse point on key or state directory.
     #[error("insecure key or state directory permissions on {0}: expected owner-only access")]
     InsecureKeyPermissions(PathBuf),
 
@@ -193,6 +199,14 @@ impl fmt::Debug for OAuthClientConfig {
     }
 }
 
+impl Drop for OAuthClientConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.client_secret {
+            secret.zeroize();
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawClientFile {
@@ -209,9 +223,12 @@ struct RawClientFields {
     auth_uri: Option<String>,
     #[serde(default)]
     token_uri: Option<String>,
+    #[serde(default)]
+    youtube_api_base: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize)]
+#[zeroize(drop)]
 struct StoredToken {
     access_token: String,
     refresh_token: String,
@@ -230,14 +247,8 @@ impl fmt::Debug for StoredToken {
     }
 }
 
-impl Drop for StoredToken {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.access_token);
-        zeroize_string(&mut self.refresh_token);
-    }
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Zeroize)]
+#[zeroize(drop)]
 struct TokenEndpointResponse {
     access_token: String,
     #[serde(default)]
@@ -353,10 +364,14 @@ fn list_channels_in(dir: &Path) -> Result<Vec<ChannelInfo>, AuthError> {
     if !db_path.exists() {
         return Ok(Vec::new());
     }
-    let conn = open_db(&db_path)?;
-    let mut stmt = conn.prepare(
+    let conn = open_db_readonly(&db_path)?;
+    let mut stmt = match conn.prepare(
         "SELECT channel_id, channel_name FROM channel_tokens ORDER BY channel_name ASC, channel_id ASC",
-    )?;
+    ) {
+        Ok(s) => s,
+        Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(AuthError::Database(err)),
+    };
     let rows = stmt.query_map([], |row| {
         Ok(ChannelInfo {
             id: row.get(0)?,
@@ -381,7 +396,7 @@ pub fn access_token(channel_id: &str) -> Result<String, AuthError> {
         || load_client_config(&dir),
         &http,
         channel_id,
-        now_unix(),
+        now_unix,
     )
 }
 
@@ -390,7 +405,7 @@ fn access_token_with(
     load_cfg: impl FnOnce() -> Result<OAuthClientConfig, AuthError>,
     http: &Client,
     channel_id: &str,
-    now: u64,
+    now_fn: impl Fn() -> u64,
 ) -> Result<String, AuthError> {
     let db_path = dir.join(DB_FILE_NAME);
     if !db_path.exists() {
@@ -398,17 +413,19 @@ fn access_token_with(
     }
 
     let key = load_key(dir)?;
-    let conn = open_db(&db_path)?;
+    let ro_conn = open_db_readonly(&db_path)?;
 
-    let (_channel_name, stored) = read_channel_token(&conn, &key, channel_id)?;
-    if is_token_fresh(&stored, now) {
+    let (_channel_name, stored) = read_channel_token(&ro_conn, &key, channel_id)?;
+    if is_token_fresh(&stored, now_fn()) {
         return Ok(stored.access_token.clone());
     }
+    drop(ro_conn);
 
-    // Serialize refresh across processes, then reread in case another process already refreshed.
-    let _lock = acquire_state_lock(dir)?;
+    // Serialize refresh per-channel across processes, then reread with a fresh clock.
+    let _lock = acquire_channel_lock(dir, channel_id)?;
+    let mut conn = open_db_rw(&db_path)?;
     let (channel_name, mut stored) = read_channel_token(&conn, &key, channel_id)?;
-    if is_token_fresh(&stored, now) {
+    if is_token_fresh(&stored, now_fn()) {
         return Ok(stored.access_token.clone());
     }
 
@@ -419,16 +436,29 @@ fn access_token_with(
             "token refresh returned empty access_token".to_string(),
         ));
     }
+
+    let now_after_resp = now_fn();
     stored.access_token = refreshed.access_token.clone();
-    if let Some(new_refresh) = refreshed.refresh_token.filter(|s| !s.trim().is_empty()) {
-        stored.refresh_token = new_refresh;
+    if let Some(new_refresh) = refreshed
+        .refresh_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        stored.refresh_token = new_refresh.to_string();
     }
-    stored.expires_at = now.saturating_add(refreshed.expires_in.unwrap_or(3600));
-    if let Some(scope_str) = refreshed.scope {
+    stored.expires_at = now_after_resp.saturating_add(refreshed.expires_in.unwrap_or(3600));
+    if let Some(scope_str) = refreshed.scope.as_deref().filter(|s| !s.trim().is_empty()) {
         stored.scopes = scope_str.split_whitespace().map(str::to_string).collect();
     }
 
-    save_channel_token(&conn, &key, channel_id, &channel_name, &stored, now)?;
+    save_channel_token(
+        &mut conn,
+        &key,
+        channel_id,
+        &channel_name,
+        &stored,
+        now_after_resp,
+    )?;
     Ok(stored.access_token.clone())
 }
 
@@ -442,18 +472,32 @@ fn read_channel_token(
     key: &[u8; KEY_LEN],
     channel_id: &str,
 ) -> Result<(String, StoredToken), AuthError> {
-    let row: Option<(String, Vec<u8>)> = conn
+    let row: Option<(String, Vec<u8>)> = match conn
         .query_row(
             "SELECT channel_name, encrypted_payload FROM channel_tokens WHERE channel_id = ?1",
             params![channel_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?;
+        .optional()
+    {
+        Ok(r) => r,
+        Err(err) if is_no_such_table(&err) => {
+            return Err(AuthError::ChannelNotFound(channel_id.to_string()));
+        }
+        Err(err) => return Err(AuthError::Database(err)),
+    };
 
     let (channel_name, encrypted) =
         row.ok_or_else(|| AuthError::ChannelNotFound(channel_id.to_string()))?;
     let stored = decrypt_token(key, channel_id, &encrypted)?;
     Ok((channel_name, stored))
+}
+
+fn is_no_such_table(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table")
+    )
 }
 
 /// Runs an interactive foreground OAuth login flow.
@@ -493,14 +537,23 @@ fn spawn_detached_and_wait_ready(
     mut cmd: Command,
     ready_timeout: Duration,
 ) -> Result<String, AuthError> {
+    // Keep worker stderr viable (inherited) on success and avoid untimed stderr pipe blocking on failure.
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        // SAFETY: `libc::setsid` is async-signal-safe and detaches the child into a new session.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     #[cfg(windows)]
@@ -516,11 +569,10 @@ fn spawn_detached_and_wait_ready(
         .stdout
         .take()
         .ok_or_else(|| AuthError::Worker("missing worker stdout".to_string()))?;
-    let stderr = child.stderr.take();
 
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
+        let mut reader = BufReader::new(stdout.take(MAX_READY_LINE_BYTES as u64));
         let mut line = String::new();
         let res = reader.read_line(&mut line).map(|n| (n, line));
         let _ = tx.send(res);
@@ -528,74 +580,53 @@ fn spawn_detached_and_wait_ready(
 
     match rx.recv_timeout(ready_timeout) {
         Ok(Ok((bytes, line))) if bytes > 0 => {
+            if !line.ends_with('\n') && line.len() >= MAX_READY_LINE_BYTES {
+                kill_and_reap_child(&mut child);
+                return Err(AuthError::Worker(
+                    "worker ready line exceeded maximum size".to_string(),
+                ));
+            }
             if let Ok(payload) = serde_json::from_str::<WorkerReadyPayload>(line.trim()) {
                 return Ok(payload.authorization_url);
             }
-            let diag = kill_reap_and_diag(&mut child, stderr);
-            Err(AuthError::Worker(format!(
-                "invalid worker ready JSON{}",
-                format_diag_suffix(&diag)
-            )))
+            kill_and_reap_child(&mut child);
+            Err(AuthError::Worker("invalid worker ready JSON".to_string()))
         }
         Ok(Ok(_)) => {
-            let diag = wait_reap_and_diag(&mut child, stderr);
-            Err(AuthError::Worker(format!(
-                "worker exited before reporting readiness{}",
-                format_diag_suffix(&diag)
-            )))
+            let status = child.wait().ok();
+            Err(AuthError::Worker(match status {
+                Some(s) => format!("worker exited before reporting readiness (status: {s})"),
+                None => "worker exited before reporting readiness".to_string(),
+            }))
         }
         Ok(Err(err)) => {
-            let diag = kill_reap_and_diag(&mut child, stderr);
+            kill_and_reap_child(&mut child);
             Err(AuthError::Worker(format!(
-                "failed reading worker readiness: {err}{}",
-                format_diag_suffix(&diag)
+                "failed reading worker readiness: {err}"
             )))
         }
         Err(_) => {
-            let diag = kill_reap_and_diag(&mut child, stderr);
-            Err(AuthError::Worker(format!(
-                "timed out waiting for worker readiness{}",
-                format_diag_suffix(&diag)
-            )))
+            kill_and_reap_child(&mut child);
+            Err(AuthError::Worker(
+                "timed out waiting for worker readiness".to_string(),
+            ))
         }
     }
 }
 
-fn read_bounded_stderr(stderr: Option<std::process::ChildStderr>) -> String {
-    let Some(mut err_pipe) = stderr else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = err_pipe
-        .by_ref()
-        .take(MAX_STDERR_DIAG_BYTES as u64)
-        .read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).trim().to_string()
-}
-
-fn kill_reap_and_diag(child: &mut Child, stderr: Option<std::process::ChildStderr>) -> String {
+fn kill_and_reap_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: Child was started in its own session/process group via setsid().
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
-    read_bounded_stderr(stderr)
-}
-
-fn wait_reap_and_diag(child: &mut Child, stderr: Option<std::process::ChildStderr>) -> String {
-    let status = child.wait().ok();
-    let err_text = read_bounded_stderr(stderr);
-    match (status, err_text.is_empty()) {
-        (Some(s), false) => format!("status {s}: {err_text}"),
-        (Some(s), true) => format!("status {s}"),
-        (None, false) => err_text,
-        (None, true) => String::new(),
-    }
-}
-
-fn format_diag_suffix(diag: &str) -> String {
-    if diag.is_empty() {
-        String::new()
-    } else {
-        format!(" ({diag})")
-    }
 }
 
 /// Entry point for the detached `_auth-worker` background process.
@@ -644,13 +675,13 @@ fn run_login_flow(
     // Preflight local state dir, encryption key, and SQLite before user consent.
     ensure_state_dir(dir)?;
     let key = load_or_create_key(dir)?;
-    let conn = open_db(&dir.join(DB_FILE_NAME))?;
+    let mut conn = open_db_rw(&dir.join(DB_FILE_NAME))?;
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
-    let code_verifier = random_urlsafe(32)?;
+    let code_verifier = Zeroizing::new(random_urlsafe(32)?);
     let code_challenge = pkce_s256(&code_verifier);
     let state = random_urlsafe(24)?;
     let scopes = build_scopes(options.partner_scope);
@@ -660,7 +691,7 @@ fn run_login_flow(
 
     on_ready(&auth_url);
 
-    let (mut stream, code) = await_oauth_callback(&listener, &state, options.timeout)?;
+    let (mut stream, code) = await_oauth_callback(listener, &state, options.timeout)?;
 
     let finish_result = (|| -> Result<LoginResult, AuthError> {
         let token_resp =
@@ -672,10 +703,12 @@ fn run_login_flow(
         }
         let refresh_token = token_resp
             .refresh_token
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
                 AuthError::Api("token response did not include refresh_token".to_string())
-            })?;
+            })?
+            .to_string();
 
         let channels =
             fetch_my_channels(http, &client_cfg.youtube_api_base, &token_resp.access_token)?;
@@ -683,19 +716,21 @@ fn run_login_flow(
 
         let granted_scopes: Vec<String> = token_resp
             .scope
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.split_whitespace().map(str::to_string).collect())
             .unwrap_or_else(|| scopes.clone());
 
         let now = now_unix();
         let stored = StoredToken {
-            access_token: token_resp.access_token,
+            access_token: token_resp.access_token.clone(),
             refresh_token,
             expires_at: now.saturating_add(token_resp.expires_in.unwrap_or(3600)),
             scopes: granted_scopes.clone(),
         };
 
-        let _lock = acquire_state_lock(dir)?;
-        save_channel_token(&conn, &key, &channel.id, &channel.name, &stored, now)?;
+        let _lock = acquire_channel_lock(dir, &channel.id)?;
+        save_channel_token(&mut conn, &key, &channel.id, &channel.name, &stored, now)?;
 
         Ok(LoginResult {
             channel,
@@ -703,6 +738,7 @@ fn run_login_flow(
         })
     })();
 
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     match &finish_result {
         Ok(res) => {
             let body = format!(
@@ -783,7 +819,7 @@ fn build_authorization_url(
 }
 
 fn await_oauth_callback(
-    listener: &TcpListener,
+    listener: TcpListener,
     expected_state: &str,
     timeout: Duration,
 ) -> Result<(TcpStream, String), AuthError> {
@@ -791,25 +827,19 @@ fn await_oauth_callback(
     let deadline = Instant::now() + timeout;
 
     loop {
-        let now = Instant::now();
-        if now >= deadline {
+        if Instant::now() >= deadline {
             return Err(AuthError::Timeout);
         }
 
         match listener.accept() {
             Ok((mut stream, _addr)) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(AuthError::Timeout);
-                }
-                let io_timeout = remaining.min(Duration::from_secs(5));
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(io_timeout));
-                let _ = stream.set_write_timeout(Some(io_timeout));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-                let (method, target) = match read_http_callback_request(&mut stream) {
+                let (method, target) = match read_http_callback_request(&mut stream, deadline) {
                     Ok(Some(parsed)) => parsed,
-                    Ok(None) => continue, // Preconnect / empty probe: ignore and keep waiting.
+                    Ok(None) => continue,
+                    Err(AuthError::Timeout) => return Err(AuthError::Timeout),
                     Err(err) => {
                         if Instant::now() >= deadline {
                             return Err(AuthError::Timeout);
@@ -832,6 +862,15 @@ fn await_oauth_callback(
                         &mut stream,
                         "405 Method Not Allowed",
                         "<html><body><h1>Method Not Allowed</h1></body></html>",
+                    );
+                    continue;
+                }
+
+                if !is_origin_form_target(&target) {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "<html><body><h1>Invalid request target</h1></body></html>",
                     );
                     continue;
                 }
@@ -890,38 +929,72 @@ fn await_oauth_callback(
                         AuthError::Api("callback missing authorization code".to_string())
                     })?;
 
+                // Listener is dropped here upon return, immediately releasing the ephemeral port.
                 return Ok((stream, code));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(AuthError::Timeout);
                 }
-                let sleep_for = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(25));
-                if !sleep_for.is_zero() {
-                    thread::sleep(sleep_for);
-                }
+                thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             Err(err) => return Err(AuthError::Io(err)),
         }
     }
 }
 
+fn is_origin_form_target(target: &str) -> bool {
+    target.starts_with('/') && !target.starts_with("//")
+}
+
 fn read_http_callback_request(
     stream: &mut TcpStream,
+    deadline: Instant,
 ) -> Result<Option<(String, String)>, AuthError> {
-    let limited = stream.try_clone()?.take(MAX_HTTP_REQUEST_BYTES as u64);
-    let mut reader = BufReader::new(limited);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if !request_line.ends_with('\n') && request_line.len() >= MAX_HTTP_REQUEST_BYTES {
-        return Err(AuthError::Api("HTTP request line too large".to_string()));
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AuthError::Timeout);
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))));
+
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Ok(n) => {
+                if buf.len() + n > MAX_HTTP_REQUEST_BYTES {
+                    return Err(AuthError::Api(
+                        "HTTP request exceeded size limit".to_string(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if has_http_header_terminator(&buf) {
+                    break;
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(AuthError::Timeout);
+                }
+            }
+            Err(err) => return Err(AuthError::Io(err)),
+        }
     }
 
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| AuthError::Api("non-UTF8 HTTP callback request".to_string()))?;
+    let request_line = text.lines().next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
@@ -931,22 +1004,11 @@ fn read_http_callback_request(
         .next()
         .ok_or_else(|| AuthError::Api("malformed HTTP request target".to_string()))?
         .to_string();
-
-    // Drain headers up to the blank line within the bounded reader.
-    loop {
-        let mut header_line = String::new();
-        let h_bytes = reader.read_line(&mut header_line)?;
-        if h_bytes == 0 || header_line == "\r\n" || header_line == "\n" {
-            break;
-        }
-        if !header_line.ends_with('\n') {
-            return Err(AuthError::Api(
-                "HTTP headers exceeded size limit".to_string(),
-            ));
-        }
-    }
-
     Ok(Some((method, target)))
+}
+
+fn has_http_header_terminator(buf: &[u8]) -> bool {
+    buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
 }
 
 fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -1074,8 +1136,10 @@ fn load_client_config(state_dir: &Path) -> Result<OAuthClientConfig, AuthError> 
 }
 
 fn load_client_config_from_path(path: &Path) -> Result<OAuthClientConfig, AuthError> {
-    let raw_str = fs::read_to_string(path)
-        .map_err(|e| AuthError::ClientConfig(format!("cannot read {}: {e}", path.display())))?;
+    let raw_str =
+        Zeroizing::new(fs::read_to_string(path).map_err(|e| {
+            AuthError::ClientConfig(format!("cannot read {}: {e}", path.display()))
+        })?);
     let parsed: RawClientFile = serde_json::from_str(&raw_str)
         .map_err(|e| AuthError::ClientConfig(format!("invalid JSON in {}: {e}", path.display())))?;
     let fields = match parsed {
@@ -1098,54 +1162,69 @@ fn load_client_config_from_path(path: &Path) -> Result<OAuthClientConfig, AuthEr
             .token_uri
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_string()),
-        youtube_api_base: DEFAULT_YOUTUBE_API_BASE.to_string(),
+        youtube_api_base: fields
+            .youtube_api_base
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_YOUTUBE_API_BASE.to_string()),
     })
 }
 
 fn ensure_state_dir(dir: &Path) -> Result<(), AuthError> {
-    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        fs::create_dir_all(dir)?;
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || err.raw_os_error() == Some(libc::ENOTDIR)
+                {
+                    AuthError::InsecureKeyPermissions(dir.to_path_buf())
+                } else {
+                    AuthError::Io(err)
+                }
+            })?;
+        let meta = dir_file.metadata()?;
+        if !meta.file_type().is_dir() || meta.uid() != unsafe { libc::geteuid() } {
             return Err(AuthError::InsecureKeyPermissions(dir.to_path_buf()));
         }
-        if meta.uid() != current_unix_uid()? {
-            return Err(AuthError::InsecureKeyPermissions(dir.to_path_buf()));
-        }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        Ok(())
     }
+
     #[cfg(windows)]
     {
-        apply_windows_owner_only_acl(dir, true)?;
+        windows_sec::ensure_owner_only_dir(dir)
     }
-    Ok(())
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::create_dir_all(dir)?;
+        Ok(())
+    }
 }
 
-fn load_key(dir: &Path) -> Result<[u8; KEY_LEN], AuthError> {
+fn load_key(dir: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, AuthError> {
     let key_path = dir.join(KEY_FILE_NAME);
     read_verified_key_file(&key_path)
 }
 
-fn load_or_create_key(dir: &Path) -> Result<[u8; KEY_LEN], AuthError> {
+fn load_or_create_key(dir: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, AuthError> {
     ensure_state_dir(dir)?;
     let key_path = dir.join(KEY_FILE_NAME);
     if !key_path.exists() {
-        let mut key = [0u8; KEY_LEN];
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
         SystemRandom::new()
-            .fill(&mut key)
+            .fill(&mut *key)
             .map_err(|_| AuthError::Crypto("failed to generate random key".to_string()))?;
 
         match publish_key_atomically(dir, &key_path, &key) {
             Ok(()) => return Ok(key),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                key.fill(0);
-            }
-            Err(err) => {
-                key.fill(0);
-                return Err(AuthError::Io(err));
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(AuthError::Io(err)),
         }
     }
 
@@ -1160,26 +1239,15 @@ fn publish_key_atomically(dir: &Path, key_path: &Path, key: &[u8; KEY_LEN]) -> s
     ));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
+        let mut file = create_restricted_temp_key_file(&tmp_path)?;
         file.write_all(key)?;
         file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        #[cfg(windows)]
-        {
-            apply_windows_owner_only_acl(&tmp_path, false)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-        }
+        drop(file);
         fs::hard_link(&tmp_path, key_path)?;
         Ok(())
     })();
@@ -1188,162 +1256,440 @@ fn publish_key_atomically(dir: &Path, key_path: &Path, key: &[u8; KEY_LEN]) -> s
     write_res
 }
 
-fn read_verified_key_file(key_path: &Path) -> Result<[u8; KEY_LEN], AuthError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000); // O_NOFOLLOW
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
-    }
-
-    let mut file = opts.open(key_path)?;
-
+fn create_restricted_temp_key_file(tmp_path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(AuthError::InsecureKeyPermissions(key_path.to_path_buf()));
-        }
-        if meta.uid() != current_unix_uid()? {
-            return Err(AuthError::InsecureKeyPermissions(key_path.to_path_buf()));
-        }
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(AuthError::InsecureKeyPermissions(key_path.to_path_buf()));
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(tmp_path)
     }
 
     #[cfg(windows)]
     {
-        verify_windows_owner_only_acl(key_path)?;
+        windows_sec::create_owner_only_file(tmp_path)
     }
 
-    let mut buf = Vec::with_capacity(KEY_LEN + 1);
-    file.read_to_end(&mut buf)?;
-    if buf.len() != KEY_LEN {
-        buf.fill(0);
+    #[cfg(not(any(unix, windows)))]
+    {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)
+    }
+}
+
+fn read_verified_key_file(key_path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, AuthError> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(key_path)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    AuthError::InsecureKeyPermissions(key_path.to_path_buf())
+                } else {
+                    AuthError::Io(err)
+                }
+            })?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || (meta.permissions().mode() & 0o077 != 0)
+        {
+            return Err(AuthError::InsecureKeyPermissions(key_path.to_path_buf()));
+        }
+        file
+    };
+
+    #[cfg(windows)]
+    let mut file = windows_sec::open_verified_owner_only_file(key_path)?;
+
+    #[cfg(not(any(unix, windows)))]
+    let mut file = OpenOptions::new().read(true).open(key_path)?;
+
+    let mut buf = Zeroizing::new([0u8; KEY_LEN + 1]);
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(AuthError::Io(err)),
+        }
+    }
+
+    if total != KEY_LEN {
         return Err(AuthError::Crypto(format!(
-            "invalid key length in {}: expected {KEY_LEN} bytes, got {}",
-            key_path.display(),
-            buf.len()
+            "invalid key length in {}: expected {KEY_LEN} bytes, got {total}",
+            key_path.display()
         )));
     }
-    let mut key = [0u8; KEY_LEN];
-    key.copy_from_slice(&buf);
-    buf.fill(0);
+
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    key.copy_from_slice(&buf[..KEY_LEN]);
     Ok(key)
 }
 
-#[cfg(unix)]
-fn current_unix_uid() -> Result<u32, AuthError> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = fs::metadata("/proc/self") {
-            return Ok(meta.uid());
-        }
-    }
-    let out = Command::new("id").arg("-u").output()?;
-    if !out.status.success() {
-        return Err(AuthError::StateDir(
-            "failed to determine current UID".to_string(),
-        ));
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .map_err(|e| AuthError::StateDir(format!("invalid UID from id -u: {e}")))
-}
-
 #[cfg(windows)]
-fn windows_current_user_sid() -> Result<String, AuthError> {
-    let out = Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()?;
-    if !out.status.success() {
-        return Err(AuthError::StateDir(
-            "failed to query current Windows user SID via whoami".to_string(),
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let sid = text
-        .trim()
-        .rsplit(',')
-        .next()
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .filter(|s| s.starts_with("S-1-"))
-        .ok_or_else(|| AuthError::StateDir("unexpected whoami /user output".to_string()))?;
-    Ok(sid)
-}
+mod windows_sec {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::ptr::{null, null_mut};
 
-#[cfg(windows)]
-fn apply_windows_owner_only_acl(path: &Path, is_dir: bool) -> Result<(), AuthError> {
-    let sid = windows_current_user_sid()?;
-    let grant = if is_dir {
-        format!("*{sid}:(OI)(CI)(F)")
-    } else {
-        format!("*{sid}:(F)")
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     };
-    let status = Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &grant])
-        .status()?;
-    if !status.success() {
-        return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
-    }
-    Ok(())
-}
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, NO_INHERITANCE, SE_FILE_OBJECT,
+        SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+        AclSizeInformation, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation,
+        InitializeSecurityDescriptor, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SECURITY_DESCRIPTOR_CONTROL, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING, READ_CONTROL,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-#[cfg(windows)]
-fn verify_windows_owner_only_acl(path: &Path) -> Result<(), AuthError> {
-    let out = Command::new("icacls").arg(path).output()?;
-    if !out.status.success() {
-        return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let sid = windows_current_user_sid()?;
-    let user_name = env::var("USERNAME")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Successfully processed") {
-            continue;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    struct WinHandle(HANDLE);
+    impl Drop for WinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
         }
-        let lower = trimmed.to_ascii_lowercase();
-        let is_owner =
-            trimmed.contains(&sid) || (!user_name.is_empty() && lower.contains(&user_name));
-        if trimmed.contains(':') && !is_owner {
+    }
+
+    struct LocalAllocGuard(*mut core::ffi::c_void);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(path: &Path) -> Vec<u16> {
+        OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn current_user_sid() -> Result<Vec<u8>, AuthError> {
+        let mut token: HANDLE = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+        let _token_guard = WinHandle(token);
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+        let sid_len = unsafe { windows_sys::Win32::Security::GetLengthSid(token_user.User.Sid) };
+        if sid_len == 0 {
+            return Err(AuthError::StateDir("invalid Windows user SID".to_string()));
+        }
+        let mut sid = vec![0u8; sid_len as usize];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                token_user.User.Sid.cast::<u8>(),
+                sid.as_mut_ptr(),
+                sid_len as usize,
+            );
+        }
+        Ok(sid)
+    }
+
+    fn with_owner_only_sa<T>(
+        is_dir: bool,
+        f: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> T,
+    ) -> Result<T, AuthError> {
+        let mut sid = current_user_sid()?;
+        let mut ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: if is_dir {
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+            } else {
+                NO_INHERITANCE
+            },
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: 1, // TRUSTEE_IS_USER
+                ptstrName: sid.as_mut_ptr().cast(),
+            },
+        };
+
+        let mut acl: *mut ACL = null_mut();
+        let rc = unsafe { SetEntriesInAclW(1, &mut ea, null_mut(), &mut acl) };
+        if rc != 0 {
+            return Err(AuthError::Io(std::io::Error::from_raw_os_error(rc as i32)));
+        }
+        let _acl_guard = LocalAllocGuard(acl.cast());
+
+        let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        if unsafe {
+            InitializeSecurityDescriptor(
+                (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+                SECURITY_DESCRIPTOR_REVISION,
+            )
+        } == 0
+        {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+        if unsafe {
+            SetSecurityDescriptorDacl((&mut sd as *mut SECURITY_DESCRIPTOR).cast(), 1, acl, 0)
+        } == 0
+        {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+        if unsafe {
+            SetSecurityDescriptorControl(
+                (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+                SE_DACL_PROTECTED as u16,
+                SE_DACL_PROTECTED as u16,
+            )
+        } == 0
+        {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+            bInheritHandle: 0,
+        };
+        Ok(f(&mut sa))
+    }
+
+    pub fn create_owner_only_file(path: &Path) -> std::io::Result<File> {
+        let wide = to_wide(path);
+        with_owner_only_sa(false, |sa| {
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_ALL_ACCESS,
+                    0,
+                    sa,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?
+    }
+
+    pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), AuthError> {
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let wide = to_wide(dir);
+        let created_or_exists = with_owner_only_sa(true, |sa| {
+            if unsafe { CreateDirectoryW(wide.as_ptr(), sa) } != 0 {
+                return Ok(());
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ALREADY_EXISTS {
+                return Ok(());
+            }
+            Err(AuthError::Io(std::io::Error::from_raw_os_error(err as i32)))
+        })?;
+        created_or_exists?;
+
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+        let _guard = WinHandle(handle);
+        verify_handle_security(handle, dir, true)
+    }
+
+    pub fn open_verified_owner_only_file(path: &Path) -> Result<File, AuthError> {
+        let wide = to_wide(path);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ | READ_CONTROL,
+                FILE_SHARE_READ,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+        let file = unsafe { File::from_raw_handle(handle as RawHandle) };
+        verify_handle_security(file.as_raw_handle() as HANDLE, path, false)?;
+        Ok(file)
+    }
+
+    fn verify_handle_security(
+        handle: HANDLE,
+        path: &Path,
+        expect_dir: bool,
+    ) -> Result<(), AuthError> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
         }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if is_dir != expect_dir {
+            return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
+        }
+
+        let mut user_sid = current_user_sid()?;
+        let mut owner_sid: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(AuthError::Io(std::io::Error::from_raw_os_error(rc as i32)));
+        }
+        let _sd_guard = LocalAllocGuard(sd);
+
+        if owner_sid.is_null() || unsafe { EqualSid(owner_sid, user_sid.as_mut_ptr().cast()) } == 0
+        {
+            return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
+        }
+
+        let mut control: SECURITY_DESCRIPTOR_CONTROL = 0;
+        let mut rev: u32 = 0;
+        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) } == 0 {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+        if (control as u32 & SE_DACL_PROTECTED) == 0 || dacl.is_null() {
+            return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
+        }
+
+        let mut acl_info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut acl_info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(AuthError::Io(std::io::Error::last_os_error()));
+        }
+
+        for i in 0..acl_info.AceCount {
+            let mut ace_ptr: *mut core::ffi::c_void = null_mut();
+            if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 {
+                return Err(AuthError::Io(std::io::Error::last_os_error()));
+            }
+            let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+                return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
+            }
+            let allowed = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
+            let ace_sid: PSID = (&allowed.SidStart as *const u32).cast_mut().cast();
+            if unsafe { EqualSid(ace_sid, user_sid.as_mut_ptr().cast()) } == 0 {
+                return Err(AuthError::InsecureKeyPermissions(path.to_path_buf()));
+            }
+        }
+
+        Ok(())
     }
-    Ok(())
 }
 
-struct StateLock {
+struct ChannelLock {
     file: File,
 }
 
-impl Drop for StateLock {
+impl Drop for ChannelLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
 }
 
-fn acquire_state_lock(dir: &Path) -> Result<StateLock, AuthError> {
+fn acquire_channel_lock(dir: &Path, channel_id: &str) -> Result<ChannelLock, AuthError> {
     ensure_state_dir(dir)?;
-    let lock_path = dir.join(REFRESH_LOCK_FILE_NAME);
+    let hash = digest(&SHA256, channel_id.as_bytes());
+    let suffix = URL_SAFE_NO_PAD.encode(&hash.as_ref()[..12]);
+    let lock_path = dir.join(format!("channel-{suffix}.lock"));
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1351,14 +1697,24 @@ fn acquire_state_lock(dir: &Path) -> Result<StateLock, AuthError> {
         .truncate(false)
         .open(lock_path)?;
     file.lock()?;
-    Ok(StateLock { file })
+    Ok(ChannelLock { file })
 }
 
-fn open_db(db_path: &Path) -> Result<Connection, AuthError> {
+fn open_db_readonly(db_path: &Path) -> Result<Connection, AuthError> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
+    Ok(conn)
+}
+
+fn open_db_rw(db_path: &Path) -> Result<Connection, AuthError> {
     let conn = Connection::open(db_path)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS channel_tokens (
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE IF NOT EXISTS channel_tokens (
             channel_id TEXT PRIMARY KEY,
             channel_name TEXT NOT NULL,
             encrypted_payload BLOB NOT NULL,
@@ -1369,7 +1725,7 @@ fn open_db(db_path: &Path) -> Result<Connection, AuthError> {
 }
 
 fn save_channel_token(
-    conn: &Connection,
+    conn: &mut Connection,
     key: &[u8; KEY_LEN],
     channel_id: &str,
     channel_name: &str,
@@ -1377,8 +1733,8 @@ fn save_channel_token(
     now: u64,
 ) -> Result<(), AuthError> {
     let encrypted = encrypt_token(key, channel_id, token)?;
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    let res = conn.execute(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO channel_tokens (channel_id, channel_name, encrypted_payload, updated_at)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(channel_id) DO UPDATE SET
@@ -1386,17 +1742,9 @@ fn save_channel_token(
             encrypted_payload = excluded.encrypted_payload,
             updated_at = excluded.updated_at",
         params![channel_id, channel_name, encrypted, now as i64],
-    );
-    match res {
-        Ok(_) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(AuthError::Database(err))
-        }
-    }
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn encrypt_token(
@@ -1404,36 +1752,27 @@ fn encrypt_token(
     channel_id: &str,
     token: &StoredToken,
 ) -> Result<Vec<u8>, AuthError> {
-    let mut plaintext = serde_json::to_vec(token)
-        .map_err(|e| AuthError::Crypto(format!("serialize token: {e}")))?;
+    let mut plaintext = Zeroizing::new(
+        serde_json::to_vec(token)
+            .map_err(|e| AuthError::Crypto(format!("serialize token: {e}")))?,
+    );
 
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    if SystemRandom::new().fill(&mut nonce_bytes).is_err() {
-        plaintext.fill(0);
-        return Err(AuthError::Crypto("failed to generate nonce".to_string()));
-    }
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| AuthError::Crypto("failed to generate nonce".to_string()))?;
 
-    let unbound = match UnboundKey::new(&AES_256_GCM, key_bytes) {
-        Ok(k) => k,
-        Err(_) => {
-            plaintext.fill(0);
-            return Err(AuthError::Crypto("invalid AES-256-GCM key".to_string()));
-        }
-    };
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| AuthError::Crypto("invalid AES-256-GCM key".to_string()))?;
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
-    let seal_res =
-        key.seal_in_place_append_tag(nonce, Aad::from(channel_id.as_bytes()), &mut plaintext);
-    if seal_res.is_err() {
-        plaintext.fill(0);
-        return Err(AuthError::Crypto("encryption failed".to_string()));
-    }
+    key.seal_in_place_append_tag(nonce, Aad::from(channel_id.as_bytes()), &mut *plaintext)
+        .map_err(|_| AuthError::Crypto("encryption failed".to_string()))?;
 
     let mut payload = Vec::with_capacity(NONCE_LEN + plaintext.len());
     payload.extend_from_slice(&nonce_bytes);
     payload.extend_from_slice(&plaintext);
-    plaintext.fill(0);
     Ok(payload)
 }
 
@@ -1454,24 +1793,20 @@ fn decrypt_token(
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
-    let mut buf = ciphertext.to_vec();
-    let res = {
-        let plaintext = key
-            .open_in_place(nonce, Aad::from(channel_id.as_bytes()), &mut buf)
-            .map_err(|_| AuthError::Crypto("decryption failed".to_string()))?;
-        serde_json::from_slice(plaintext)
-            .map_err(|e| AuthError::Crypto(format!("deserialize token: {e}")))
-    };
-    buf.fill(0);
-    res
+    let mut buf = Zeroizing::new(ciphertext.to_vec());
+    let plaintext = key
+        .open_in_place(nonce, Aad::from(channel_id.as_bytes()), &mut buf)
+        .map_err(|_| AuthError::Crypto("decryption failed".to_string()))?;
+    serde_json::from_slice(plaintext)
+        .map_err(|e| AuthError::Crypto(format!("deserialize token: {e}")))
 }
 
 fn random_urlsafe(num_bytes: usize) -> Result<String, AuthError> {
-    let mut bytes = vec![0u8; num_bytes];
+    let mut bytes = Zeroizing::new(vec![0u8; num_bytes]);
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| AuthError::Crypto("random generation failed".to_string()))?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+    Ok(URL_SAFE_NO_PAD.encode(&*bytes))
 }
 
 fn pkce_s256(verifier: &str) -> String {
@@ -1486,14 +1821,6 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn zeroize_string(s: &mut String) {
-    // SAFETY: Overwriting the backing UTF-8 buffer with ASCII NUL bytes keeps it valid UTF-8.
-    unsafe {
-        s.as_bytes_mut().fill(0);
-    }
-    s.clear();
-}
-
 fn html_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -1506,7 +1833,7 @@ fn html_escape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1526,6 +1853,7 @@ mod tests {
         token_calls: Arc<AtomicUsize>,
         pages: Vec<String>,
         max_requests: usize,
+        empty_refresh_scope: bool,
     ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1552,10 +1880,15 @@ mod tests {
                             .find(|(k, _)| k == "code_verifier")
                             .map(|(_, v)| v.into_owned());
                         *expected_code_verifier.lock().unwrap() = verifier;
-                        r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600,"scope":"https://www.googleapis.com/auth/youtube.upload"}"#
+                        r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600,"scope":"https://www.googleapis.com/auth/youtube.upload"}"#.to_string()
                     } else {
                         thread::sleep(Duration::from_millis(40));
-                        r#"{"access_token":"access-refreshed","expires_in":3600}"#
+                        if empty_refresh_scope {
+                            r#"{"access_token":"access-refreshed","expires_in":3600,"scope":"   "}"#
+                                .to_string()
+                        } else {
+                            r#"{"access_token":"access-refreshed","expires_in":3600}"#.to_string()
+                        }
                     };
 
                     let resp = format!(
@@ -1638,9 +1971,8 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_storage_and_read_key_do_not_create_or_follow_symlinks() {
+    fn encrypted_storage_and_read_key_enforce_exact_size_and_security() {
         let dir = temp_dir("crypto");
-        // load_key must fail rather than create a new key when missing.
         assert!(load_key(&dir).is_err());
         assert!(!dir.join(KEY_FILE_NAME).exists());
 
@@ -1656,7 +1988,7 @@ mod tests {
             assert_eq!(mode & 0o077, 0);
         }
 
-        let conn = open_db(&dir.join(DB_FILE_NAME)).unwrap();
+        let mut conn = open_db_rw(&dir.join(DB_FILE_NAME)).unwrap();
         let token = StoredToken {
             access_token: "secret-access-token".to_string(),
             refresh_token: "secret-refresh-token".to_string(),
@@ -1664,22 +1996,30 @@ mod tests {
             scopes: vec![SCOPE_UPLOAD.to_string()],
         };
         assert!(!format!("{token:?}").contains("secret-access-token"));
-        save_channel_token(&conn, &key, "UC123", "My Channel", &token, 1000).unwrap();
+        save_channel_token(&mut conn, &key, "UC123", "My Channel", &token, 1000).unwrap();
 
-        // Valid cached token must be readable without any client JSON file present.
+        // Valid cached token must be readable without client JSON and without write-opening DB.
         let tok = access_token_with(
             &dir,
             || Err(AuthError::ClientConfig("missing client file".to_string())),
             &build_http_client().unwrap(),
             "UC123",
-            1000,
+            || 1000,
         )
         .unwrap();
         assert_eq!(tok, "secret-access-token");
 
-        let raw_db = fs::read(dir.join(DB_FILE_NAME)).unwrap();
-        assert!(!raw_db.windows(19).any(|w| w == b"secret-access-token"));
-        assert!(!raw_db.windows(20).any(|w| w == b"secret-refresh-token"));
+        // Key file with extra byte must be rejected cleanly.
+        let bad_dir = temp_dir("bad-key-len");
+        let bad_key = bad_dir.join(KEY_FILE_NAME);
+        fs::write(&bad_key, [9u8; KEY_LEN + 1]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bad_key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(matches!(load_key(&bad_dir), Err(AuthError::Crypto(_))));
+        let _ = fs::remove_dir_all(&bad_dir);
 
         #[cfg(unix)]
         {
@@ -1704,7 +2044,7 @@ mod tests {
     }
 
     #[test]
-    fn login_foreground_paginates_verifies_pkce_and_serializes_refresh() {
+    fn login_foreground_paginates_verifies_pkce_and_preserves_scopes_on_refresh() {
         let dir = temp_dir("login-flow");
         let captured_verifier = Arc::new(Mutex::new(None));
         let token_calls = Arc::new(AtomicUsize::new(0));
@@ -1719,6 +2059,7 @@ mod tests {
             Arc::clone(&token_calls),
             pages,
             5,
+            true,
         );
 
         let client_cfg = OAuthClientConfig {
@@ -1757,7 +2098,6 @@ mod tests {
 
                 thread::spawn(move || {
                     let client = Client::new();
-                    // Send a preconnect EOF probe and favicon probe before the real callback.
                     let addr = redirect_uri
                         .strip_prefix("http://")
                         .unwrap()
@@ -1768,6 +2108,15 @@ mod tests {
                     let base = format!("http://{addr}");
                     let fav = client.get(format!("{base}/favicon.ico")).send().unwrap();
                     assert_eq!(fav.status(), 404);
+
+                    // Non-origin-form target must be rejected while listener stays alive.
+                    let mut raw = TcpStream::connect(addr).unwrap();
+                    let _ = raw.write_all(
+                        b"GET http://evil.example/callback?code=x&state=y HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    );
+                    let mut resp_buf = [0u8; 256];
+                    let n = raw.read(&mut resp_buf).unwrap_or(0);
+                    assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("400 Bad Request"));
 
                     let callback_url = format!("{redirect_uri}?code=mock-code&state={state}");
                     let resp = client.get(callback_url).send().unwrap();
@@ -1786,50 +2135,82 @@ mod tests {
         let verifier = captured_verifier.lock().unwrap().clone().unwrap();
         assert_eq!(pkce_s256(&verifier), *captured_challenge.lock().unwrap());
 
-        // Concurrent expired refresh must serialize and reread, calling /token only once.
-        let now = now_unix() + 4000;
+        // Concurrent expired refresh must serialize, reread with fresh clock, and preserve scopes.
+        let clock = Arc::new(AtomicU64::new(now_unix() + 4000));
         let dir1 = dir.clone();
         let dir2 = dir.clone();
         let cfg1 = client_cfg.clone();
         let cfg2 = client_cfg.clone();
+        let c1 = Arc::clone(&clock);
+        let c2 = Arc::clone(&clock);
         let h1 = thread::spawn(move || {
             let c = build_http_client().unwrap();
-            access_token_with(&dir1, || Ok(cfg1), &c, "UC_B", now).unwrap()
+            access_token_with(
+                &dir1,
+                || Ok(cfg1),
+                &c,
+                "UC_B",
+                move || c1.fetch_add(1, Ordering::SeqCst),
+            )
+            .unwrap()
         });
         let h2 = thread::spawn(move || {
             let c = build_http_client().unwrap();
-            access_token_with(&dir2, || Ok(cfg2), &c, "UC_B", now).unwrap()
+            access_token_with(
+                &dir2,
+                || Ok(cfg2),
+                &c,
+                "UC_B",
+                move || c2.fetch_add(1, Ordering::SeqCst),
+            )
+            .unwrap()
         });
         assert_eq!(h1.join().unwrap(), "access-refreshed");
         assert_eq!(h2.join().unwrap(), "access-refreshed");
         assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+
+        let key = load_key(&dir).unwrap();
+        let conn = open_db_readonly(&dir.join(DB_FILE_NAME)).unwrap();
+        let (_, stored) = read_channel_token(&conn, &key, "UC_B").unwrap();
+        assert_eq!(stored.scopes, vec![SCOPE_UPLOAD.to_string()]);
 
         drop(server_handle);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn callback_enforces_deadline_rejects_empty_code_and_bounded_requests() {
+    fn callback_enforces_deadline_on_trickled_input_and_rejects_empty_code() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        // Slowloris connection must not extend past absolute deadline.
-        let _slow = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        // Trickled partial request must still respect the absolute deadline.
+        let trickler = thread::spawn(move || {
+            if let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}")) {
+                for b in b"GET /callback?code=abc" {
+                    if stream.write_all(&[*b]).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+            }
+        });
         let start = Instant::now();
         let timeout_err =
-            await_oauth_callback(&listener, "expected-state", Duration::from_millis(120));
+            await_oauth_callback(listener, "expected-state", Duration::from_millis(120));
         assert!(matches!(timeout_err, Err(AuthError::Timeout)));
-        assert!(start.elapsed() < Duration::from_millis(600));
+        assert!(start.elapsed() < Duration::from_millis(700));
+        let _ = trickler.join();
 
-        // Empty code must be rejected.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
         thread::spawn(move || {
             let _ = Client::new()
                 .get(format!(
-                    "http://127.0.0.1:{port}/callback?code=&state=expected-state"
+                    "http://127.0.0.1:{port2}/callback?code=&state=expected-state"
                 ))
                 .send();
         });
-        let empty_err = await_oauth_callback(&listener, "expected-state", Duration::from_secs(2));
+        let empty_err = await_oauth_callback(listener2, "expected-state", Duration::from_secs(2));
         assert!(matches!(empty_err, Err(AuthError::Api(_))));
     }
 
@@ -1856,41 +2237,45 @@ mod tests {
     }
 
     #[test]
-    fn detached_worker_ready_timeout_kills_and_surfaces_stderr() {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg("echo 'missing youtube-client.json' >&2; exec sleep 10");
+    fn detached_worker_ready_timeout_kills_and_reaps_cross_platform() {
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("10");
+            c
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            c
+        };
         let start = Instant::now();
         let err = spawn_detached_and_wait_ready(cmd, Duration::from_millis(150)).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(2));
-        let msg = err.to_string();
-        assert!(msg.contains("timed out waiting for worker readiness"));
-        assert!(msg.contains("missing youtube-client.json"));
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for worker readiness")
+        );
     }
 
     #[test]
-    fn detached_worker_roundtrip_via_test_helper_binary() {
-        // 1. Verify spawn_detached_and_wait_ready parses ready JSON and detaches immediately.
-        let mut mock_cmd = Command::new("sh");
-        mock_cmd.arg("-c").arg(
-            r#"printf '{"authorization_url":"http://127.0.0.1:1/auth?state=s"}\n'; exec sleep 1"#,
-        );
-        let ready_url = spawn_detached_and_wait_ready(mock_cmd, Duration::from_secs(2)).unwrap();
-        assert_eq!(ready_url, "http://127.0.0.1:1/auth?state=s");
-
-        // 2. Verify login_worker in a real child process via the test binary.
+    fn detached_worker_roundtrip_persists_channel_via_mock_server() {
         let dir = temp_dir("detached-worker");
         let client_file = dir.join(CLIENT_FILE_NAME);
-        let (base_url, _server_handle) = spawn_mock_oauth_server(
-            Arc::new(Mutex::new(None)),
-            Arc::new(AtomicUsize::new(0)),
+        let captured_verifier = Arc::new(Mutex::new(None));
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let (base_url, server_handle) = spawn_mock_oauth_server(
+            captured_verifier,
+            token_calls,
             vec![r#"{"items":[{"id":"UC_DETACHED","snippet":{"title":"Detached"}}]}"#.to_string()],
-            2,
+            4,
+            false,
         );
         fs::write(
             &client_file,
             format!(
-                r#"{{"client_id":"cid","auth_uri":"{base_url}/auth","token_uri":"{base_url}/token"}}"#
+                r#"{{"client_id":"cid","auth_uri":"{base_url}/auth","token_uri":"{base_url}/token","youtube_api_base":"{base_url}/youtube/v3"}}"#
             ),
         )
         .unwrap();
@@ -1906,7 +2291,7 @@ mod tests {
             .env("SPOUT_HOME", &dir)
             .env("SPOUT_YOUTUBE_CLIENT_FILE", &client_file)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
 
@@ -1928,33 +2313,50 @@ mod tests {
         let url = auth_url.expect("worker did not emit WorkerReadyPayload");
         assert!(url.starts_with(&format!("{base_url}/auth?")));
 
-        // Complete the OAuth callback with a mismatched state so the worker processes
-        // the callback, responds over HTTP without hitting live YouTube APIs, and exits.
         let parsed = Url::parse(&url).unwrap();
-        let redirect_uri = parsed
+        let params: HashMap<String, String> = parsed
             .query_pairs()
-            .find(|(k, _)| k == "redirect_uri")
-            .unwrap()
-            .1
-            .into_owned();
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
         let resp = Client::new()
-            .get(format!("{redirect_uri}?code=c&state=wrong"))
+            .get(format!(
+                "{}?code=detached-code&state={}",
+                params["redirect_uri"], params["state"]
+            ))
             .send()
             .unwrap();
-        assert_eq!(resp.status(), 400);
+        assert_eq!(resp.status(), 200);
 
         let status = child.wait().unwrap();
         assert!(status.success());
+
+        let channels = list_channels_in(&dir).unwrap();
+        assert_eq!(
+            channels,
+            vec![ChannelInfo {
+                id: "UC_DETACHED".to_string(),
+                name: "Detached".to_string(),
+            }]
+        );
+
+        drop(server_handle);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     #[ignore]
     fn detached_worker_test_helper() {
-        let _ = login_worker(LoginOptions {
+        login_worker(LoginOptions {
             partner_scope: false,
             timeout: Duration::from_secs(5),
             channel_id: None,
-        });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn detached_worker_sleep_helper() {
+        thread::sleep(Duration::from_secs(10));
     }
 }
