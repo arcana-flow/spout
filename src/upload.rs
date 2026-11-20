@@ -1,23 +1,34 @@
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION,
+    RANGE, RETRY_AFTER,
 };
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::Url;
 
 const DEFAULT_UPLOAD_BASE_URL: &str = "https://www.googleapis.com/upload/youtube/v3";
 const DEFAULT_API_BASE_URL: &str = "https://www.googleapis.com/youtube/v3";
 const DEFAULT_PARTNER_BASE_URL: &str = "https://www.googleapis.com/youtube/partner/v1";
+const DEFAULT_CATEGORY_ID: &str = "22";
 const CHUNK_GRANULARITY: usize = 256 * 1024;
 const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const MAX_STALLED_RETRIES: usize = 3;
+const MAX_PROBE_RETRIES: usize = 3;
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+const MAX_JSON_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Target audience visibility for an uploaded video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +58,8 @@ pub struct Submit {
     pub title: String,
     pub description: String,
     pub channel_id: String,
+    #[serde(default)]
+    pub category_id: Option<String>,
     pub visibility: Visibility,
     pub ad_timestamps: Vec<u64>,
     pub content_owner: Option<String>,
@@ -111,15 +124,66 @@ pub trait Hooks {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct VideoInsertResponse {
+    id: String,
+    #[serde(default)]
+    snippet: Option<VideoSnippetResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoSnippetResponse {
+    #[serde(default)]
+    channel_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VideosListResponse {
+    items: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleErrorEnvelope {
+    error: Option<GoogleErrorBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleErrorBody {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    errors: Vec<GoogleErrorItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleErrorItem {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 /// YouTube upload client implementing the Data API v3 resumable upload protocol
 /// and Content ID API advertising configuration.
 pub struct YouTube {
     client: Client,
     token: String,
-    upload_base_url: String,
-    api_base_url: String,
-    partner_base_url: String,
+    upload_base_url: Url,
+    api_base_url: Url,
+    partner_base_url: Url,
     chunk_size: usize,
+    retry_base_delay: Duration,
+}
+
+impl fmt::Debug for YouTube {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YouTube")
+            .field("token", &"<redacted>")
+            .field("upload_base_url", &self.upload_base_url.as_str())
+            .field("api_base_url", &self.api_base_url.as_str())
+            .field("partner_base_url", &self.partner_base_url.as_str())
+            .field("chunk_size", &self.chunk_size)
+            .finish()
+    }
 }
 
 impl YouTube {
@@ -142,17 +206,19 @@ impl YouTube {
     ) -> Self {
         let client = Client::builder()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(300))
             .build()
             .expect("failed to build reqwest blocking client");
 
         Self {
             client,
             token: token.into(),
-            upload_base_url: upload_base_url.into().trim_end_matches('/').to_string(),
-            api_base_url: api_base_url.into().trim_end_matches('/').to_string(),
-            partner_base_url: partner_base_url.into().trim_end_matches('/').to_string(),
+            upload_base_url: parse_base_url(&upload_base_url.into()),
+            api_base_url: parse_base_url(&api_base_url.into()),
+            partner_base_url: parse_base_url(&partner_base_url.into()),
             chunk_size: DEFAULT_CHUNK_SIZE,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         }
     }
 
@@ -162,6 +228,12 @@ impl YouTube {
             .max(CHUNK_GRANULARITY)
             .div_ceil(CHUNK_GRANULARITY);
         self.chunk_size = units * CHUNK_GRANULARITY;
+        self
+    }
+
+    /// Overrides the base retry backoff delay (useful for deterministic tests).
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
         self
     }
 
@@ -227,6 +299,13 @@ impl YouTube {
         }
     }
 
+    fn auth_header(&self) -> Result<HeaderValue, String> {
+        let mut val = HeaderValue::from_str(&format!("Bearer {}", self.token))
+            .map_err(|_| "invalid OAuth token for Authorization header".to_string())?;
+        val.set_sensitive(true);
+        Ok(val)
+    }
+
     fn run_post_upload(
         &self,
         submit: &Submit,
@@ -254,7 +333,11 @@ impl YouTube {
             match stage {
                 Stage::Thumbnail => {
                     if let Some(thumb_path) = &submit.thumbnail_path
-                        && let Err(error) = self.set_thumbnail(&video_id, thumb_path)
+                        && let Err(error) = self.set_thumbnail(
+                            &video_id,
+                            thumb_path,
+                            submit.content_owner.as_deref(),
+                        )
                     {
                         return Outcome::Partial {
                             video_id,
@@ -307,7 +390,11 @@ impl YouTube {
                 }
                 Stage::Visibility => {
                     if submit.visibility != Visibility::Private
-                        && let Err(error) = self.set_visibility(&video_id, submit.visibility)
+                        && let Err(error) = self.set_visibility(
+                            &video_id,
+                            submit.visibility,
+                            submit.content_owner.as_deref(),
+                        )
                     {
                         return Outcome::Partial {
                             video_id,
@@ -354,21 +441,30 @@ impl YouTube {
             ));
         }
 
+        let auth = self
+            .auth_header()
+            .map_err(|e| UploadAbort::Failed(Checkpoint::NoVideo, e))?;
         let mime_type = video_mime_type(&submit.video_path);
-        let session_uri = self.initiate_resumable_session(submit, total_bytes, mime_type)?;
+        let mut session_url =
+            self.initiate_resumable_session(submit, total_bytes, mime_type, &auth)?;
         hooks.progress(0, total_bytes);
 
         let mut offset: u64 = 0;
         let mut stalled_retries: usize = 0;
+        let mut final_unconfirmed_persisted = false;
         let mut buf = vec![0u8; self.chunk_size];
 
         while offset < total_bytes {
             if hooks.is_cancelled() {
-                return Err(UploadAbort::Cancelled(Checkpoint::NoVideo));
+                let cp = if final_unconfirmed_persisted {
+                    Checkpoint::Unconfirmed
+                } else {
+                    Checkpoint::NoVideo
+                };
+                return Err(UploadAbort::Cancelled(cp));
             }
 
-            let remaining = (total_bytes - offset) as usize;
-            let to_read = remaining.min(self.chunk_size);
+            let to_read = (total_bytes - offset).min(self.chunk_size as u64) as usize;
             file.seek(SeekFrom::Start(offset)).map_err(|e| {
                 UploadAbort::Failed(Checkpoint::NoVideo, format!("failed to seek video: {e}"))
             })?;
@@ -380,10 +476,20 @@ impl YouTube {
             let is_final_chunk = end_inclusive + 1 == total_bytes;
             let content_range = format!("bytes {offset}-{end_inclusive}/{total_bytes}");
 
+            if is_final_chunk && !final_unconfirmed_persisted {
+                hooks.checkpoint(&Checkpoint::Unconfirmed).map_err(|e| {
+                    UploadAbort::Failed(
+                        Checkpoint::NoVideo,
+                        format!("failed to persist pre-final checkpoint: {e}"),
+                    )
+                })?;
+                final_unconfirmed_persisted = true;
+            }
+
             let response = self
                 .client
-                .put(&session_uri)
-                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .put(session_url.clone())
+                .header(AUTHORIZATION, auth.clone())
                 .header(CONTENT_LENGTH, to_read.to_string())
                 .header(CONTENT_RANGE, content_range)
                 .header(CONTENT_TYPE, mime_type)
@@ -393,75 +499,135 @@ impl YouTube {
             match response {
                 Ok(resp) => {
                     let status = resp.status();
+                    if let Some(loc_hdr) = resp.headers().get(LOCATION) {
+                        session_url = validate_location_header(loc_hdr, &self.upload_base_url)
+                            .map_err(|e| {
+                                let cp = if final_unconfirmed_persisted {
+                                    Checkpoint::Unconfirmed
+                                } else {
+                                    Checkpoint::NoVideo
+                                };
+                                UploadAbort::Failed(cp, e)
+                            })?;
+                    }
+
                     if status == StatusCode::OK || status == StatusCode::CREATED {
-                        let video_id = parse_video_id_from_response(resp)
-                            .map_err(|e| UploadAbort::Failed(Checkpoint::Unconfirmed, e))?;
+                        let video_id = parse_video_id_from_response(
+                            resp,
+                            &submit.channel_id,
+                            Checkpoint::Unconfirmed,
+                        )?;
                         hooks.progress(total_bytes, total_bytes);
                         return Ok(video_id);
                     }
 
                     if status == StatusCode::PERMANENT_REDIRECT {
-                        let ack = parse_acknowledged_bytes(resp.headers().get(RANGE), offset);
-                        if ack > offset {
-                            stalled_retries = 0;
-                            offset = ack;
-                            hooks.progress(offset, total_bytes);
-                            continue;
+                        let parsed_ack = parse_range_header(resp.headers().get(RANGE), total_bytes)
+                            .map_err(|e| {
+                                let cp = if is_final_chunk {
+                                    Checkpoint::Unconfirmed
+                                } else {
+                                    Checkpoint::NoVideo
+                                };
+                                UploadAbort::Failed(cp, e)
+                            })?;
+
+                        if let Some(ack) = parsed_ack {
+                            if ack > offset && ack < total_bytes {
+                                stalled_retries = 0;
+                                offset = ack;
+                                hooks.progress(offset, total_bytes);
+                                continue;
+                            }
+                            if ack == total_bytes {
+                                match self.probe_session_with_backoff(
+                                    &mut session_url,
+                                    total_bytes,
+                                    offset,
+                                    true,
+                                    &submit.channel_id,
+                                    &auth,
+                                    &mut stalled_retries,
+                                    hooks,
+                                    "server returned 308 at total_bytes",
+                                    None,
+                                )? {
+                                    ResumeState::Completed(video_id) => return Ok(video_id),
+                                    ResumeState::ContinueAt(next_offset) => {
+                                        offset = next_offset;
+                                        continue;
+                                    }
+                                }
+                            }
                         }
-                        if is_final_chunk {
-                            return Err(UploadAbort::Failed(
-                                Checkpoint::Unconfirmed,
-                                "server returned 308 without advancing past final chunk"
-                                    .to_string(),
-                            ));
-                        }
+
+                        // Backward or non-progress 308
                         stalled_retries += 1;
                         if stalled_retries > MAX_STALLED_RETRIES {
+                            let cp = if is_final_chunk {
+                                Checkpoint::Unconfirmed
+                            } else {
+                                Checkpoint::NoVideo
+                            };
                             return Err(UploadAbort::Failed(
-                                Checkpoint::NoVideo,
-                                "upload stalled after repeated 308 responses without progress"
+                                cp,
+                                "upload stalled after repeated 308 responses without forward progress"
                                     .to_string(),
                             ));
+                        }
+                        if let Some(ack) = parsed_ack
+                            && ack < offset
+                        {
+                            offset = ack;
                         }
                         continue;
                     }
 
-                    if status.is_server_error() {
-                        match self.query_and_resume(
-                            &session_uri,
+                    if is_ambiguous_retryable_status(status) {
+                        let retry_after = parse_retry_after(resp.headers());
+                        match self.probe_session_with_backoff(
+                            &mut session_url,
                             total_bytes,
                             offset,
                             is_final_chunk,
+                            &submit.channel_id,
+                            &auth,
                             &mut stalled_retries,
                             hooks,
-                            format!("server error {status} during chunk upload"),
+                            &format!("HTTP {status} during chunk upload"),
+                            retry_after,
                         )? {
                             ResumeState::Completed(video_id) => return Ok(video_id),
-                            ResumeState::ContinueAt(next_offset) => offset = next_offset,
+                            ResumeState::ContinueAt(next_offset) => {
+                                offset = next_offset;
+                                continue;
+                            }
                         }
-                        continue;
                     }
 
-                    let body_text = resp.text().unwrap_or_default();
-                    let cp = if is_final_chunk && !status.is_client_error() {
-                        Checkpoint::Unconfirmed
-                    } else {
-                        Checkpoint::NoVideo
-                    };
+                    // Explicit 404/410 directly on chunk PUT means session is gone before completion
+                    let snippet = read_error_snippet(resp);
                     return Err(UploadAbort::Failed(
-                        cp,
-                        format!("chunk upload failed with HTTP {status}: {body_text}"),
+                        Checkpoint::NoVideo,
+                        format!("chunk upload failed with HTTP {status}: {snippet}"),
                     ));
                 }
                 Err(err) => {
-                    match self.query_and_resume(
-                        &session_uri,
+                    let cause = format!(
+                        "network error during chunk upload: {}",
+                        sanitize_reqwest_error(err)
+                    );
+                    match self.probe_session_with_backoff(
+                        &mut session_url,
                         total_bytes,
                         offset,
                         is_final_chunk,
+                        &submit.channel_id,
+                        &auth,
                         &mut stalled_retries,
                         hooks,
-                        format!("network error during chunk upload: {err}"),
+                        &cause,
+                        None,
                     )? {
                         ResumeState::Completed(video_id) => return Ok(video_id),
                         ResumeState::ContinueAt(next_offset) => offset = next_offset,
@@ -477,80 +643,134 @@ impl YouTube {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn query_and_resume(
+    fn probe_session_with_backoff(
         &self,
-        session_uri: &str,
+        session_url: &mut Url,
         total_bytes: u64,
         current_offset: u64,
         is_final_chunk: bool,
+        expected_channel_id: &str,
+        auth: &HeaderValue,
         stalled_retries: &mut usize,
         hooks: &mut impl Hooks,
-        cause: String,
+        cause: &str,
+        initial_retry_after: Option<Duration>,
     ) -> Result<ResumeState, UploadAbort> {
-        let query_resp = self
-            .client
-            .put(session_uri)
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
-            .header(CONTENT_LENGTH, "0")
-            .header(CONTENT_RANGE, format!("bytes */{total_bytes}"))
-            .send();
+        let fail_cp = if is_final_chunk {
+            Checkpoint::Unconfirmed
+        } else {
+            Checkpoint::NoVideo
+        };
 
-        match query_resp {
-            Ok(resp) => {
-                let status = resp.status();
-                if status == StatusCode::OK || status == StatusCode::CREATED {
-                    let video_id = parse_video_id_from_response(resp)
-                        .map_err(|e| UploadAbort::Failed(Checkpoint::Unconfirmed, e))?;
-                    hooks.progress(total_bytes, total_bytes);
-                    return Ok(ResumeState::Completed(video_id));
+        let mut next_delay = initial_retry_after;
+
+        for attempt in 0..=MAX_PROBE_RETRIES {
+            if hooks.is_cancelled() {
+                return Err(UploadAbort::Cancelled(fail_cp));
+            }
+            if let Some(delay) = next_delay {
+                thread::sleep(delay);
+                if hooks.is_cancelled() {
+                    return Err(UploadAbort::Cancelled(fail_cp));
                 }
+            } else if attempt > 0 {
+                let exp = self
+                    .retry_base_delay
+                    .saturating_mul(1u32.checked_shl((attempt - 1) as u32).unwrap_or(u32::MAX))
+                    .min(MAX_BACKOFF);
+                thread::sleep(exp);
+                if hooks.is_cancelled() {
+                    return Err(UploadAbort::Cancelled(fail_cp));
+                }
+            }
 
-                if status == StatusCode::PERMANENT_REDIRECT {
-                    let ack = parse_acknowledged_bytes(resp.headers().get(RANGE), 0);
-                    if ack > current_offset {
-                        *stalled_retries = 0;
-                    } else {
-                        *stalled_retries += 1;
-                        if *stalled_retries > MAX_STALLED_RETRIES {
-                            let cp = if is_final_chunk {
-                                Checkpoint::Unconfirmed
-                            } else {
-                                Checkpoint::NoVideo
-                            };
+            let query_resp = self
+                .client
+                .put(session_url.clone())
+                .header(AUTHORIZATION, auth.clone())
+                .header(CONTENT_LENGTH, "0")
+                .header(CONTENT_RANGE, format!("bytes */{total_bytes}"))
+                .send();
+
+            match query_resp {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if let Some(loc_hdr) = resp.headers().get(LOCATION) {
+                        *session_url = validate_location_header(loc_hdr, &self.upload_base_url)
+                            .map_err(|e| UploadAbort::Failed(fail_cp.clone(), e))?;
+                    }
+
+                    if status == StatusCode::OK || status == StatusCode::CREATED {
+                        let video_id = parse_video_id_from_response(
+                            resp,
+                            expected_channel_id,
+                            Checkpoint::Unconfirmed,
+                        )?;
+                        hooks.progress(total_bytes, total_bytes);
+                        return Ok(ResumeState::Completed(video_id));
+                    }
+
+                    if status == StatusCode::PERMANENT_REDIRECT {
+                        let ack = parse_range_header(resp.headers().get(RANGE), total_bytes)
+                            .map_err(|e| UploadAbort::Failed(fail_cp.clone(), e))?
+                            .unwrap_or(0);
+
+                        if ack >= total_bytes {
                             return Err(UploadAbort::Failed(
-                                cp,
-                                format!(
-                                    "{cause}; resume made no progress after {MAX_STALLED_RETRIES} attempts"
-                                ),
+                                Checkpoint::Unconfirmed,
+                                "session probe returned 308 at total_bytes without video resource"
+                                    .to_string(),
                             ));
                         }
-                    }
-                    hooks.progress(ack, total_bytes);
-                    return Ok(ResumeState::ContinueAt(ack));
-                }
 
-                let cp = if is_final_chunk {
-                    Checkpoint::Unconfirmed
-                } else {
-                    Checkpoint::NoVideo
-                };
-                Err(UploadAbort::Failed(
-                    cp,
-                    format!("{cause}; session query returned HTTP {status}"),
-                ))
-            }
-            Err(query_err) => {
-                let cp = if is_final_chunk {
-                    Checkpoint::Unconfirmed
-                } else {
-                    Checkpoint::NoVideo
-                };
-                Err(UploadAbort::Failed(
-                    cp,
-                    format!("{cause}; session query failed: {query_err}"),
-                ))
+                        if ack > current_offset {
+                            *stalled_retries = 0;
+                        } else {
+                            *stalled_retries += 1;
+                            if *stalled_retries > MAX_STALLED_RETRIES {
+                                return Err(UploadAbort::Failed(
+                                    fail_cp,
+                                    format!(
+                                        "{cause}; resume made no progress after {MAX_STALLED_RETRIES} attempts"
+                                    ),
+                                ));
+                            }
+                        }
+                        hooks.progress(ack, total_bytes);
+                        return Ok(ResumeState::ContinueAt(ack));
+                    }
+
+                    if is_ambiguous_retryable_status(status) && attempt < MAX_PROBE_RETRIES {
+                        next_delay = parse_retry_after(resp.headers());
+                        continue;
+                    }
+
+                    // On 404/410 after an ambiguous final chunk, remain Unconfirmed; otherwise NoVideo if not final
+                    return Err(UploadAbort::Failed(
+                        fail_cp,
+                        format!("{cause}; session query returned HTTP {status}"),
+                    ));
+                }
+                Err(query_err) => {
+                    if attempt < MAX_PROBE_RETRIES {
+                        next_delay = None;
+                        continue;
+                    }
+                    return Err(UploadAbort::Failed(
+                        fail_cp,
+                        format!(
+                            "{cause}; session query failed: {}",
+                            sanitize_reqwest_error(query_err)
+                        ),
+                    ));
+                }
             }
         }
+
+        Err(UploadAbort::Failed(
+            fail_cp,
+            format!("{cause}; session probe exhausted retries"),
+        ))
     }
 
     fn initiate_resumable_session(
@@ -558,23 +778,39 @@ impl YouTube {
         submit: &Submit,
         total_bytes: u64,
         mime_type: &str,
-    ) -> Result<String, UploadAbort> {
-        let url = format!(
-            "{}/videos?uploadType=resumable&part=snippet,status",
-            self.upload_base_url
-        );
-        let mut snippet = json!({
-            "title": submit.title,
-            "description": submit.description,
-        });
-        if !submit.channel_id.is_empty()
-            && let Some(obj) = snippet.as_object_mut()
+        auth: &HeaderValue,
+    ) -> Result<Url, UploadAbort> {
+        let mut url = self.upload_base_url.clone();
         {
-            obj.insert("channelId".to_string(), json!(submit.channel_id));
+            let mut segs = url.path_segments_mut().map_err(|_| {
+                UploadAbort::Failed(Checkpoint::NoVideo, "invalid upload base URL".to_string())
+            })?;
+            segs.push("videos");
+        }
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("uploadType", "resumable");
+            qp.append_pair("part", "snippet,status");
+            if let Some(owner) = &submit.content_owner {
+                qp.append_pair("onBehalfOfContentOwner", owner);
+                if !submit.channel_id.is_empty() {
+                    qp.append_pair("onBehalfOfContentOwnerChannel", &submit.channel_id);
+                }
+            }
         }
 
+        let category_id = submit
+            .category_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_CATEGORY_ID);
+
         let payload = json!({
-            "snippet": snippet,
+            "snippet": {
+                "title": submit.title,
+                "description": submit.description,
+                "categoryId": category_id,
+            },
             "status": {
                 "privacyStatus": Visibility::Private.as_str(),
             }
@@ -582,8 +818,8 @@ impl YouTube {
 
         let resp = self
             .client
-            .post(&url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .post(url)
+            .header(AUTHORIZATION, auth.clone())
             .header("X-Upload-Content-Length", total_bytes.to_string())
             .header("X-Upload-Content-Type", mime_type)
             .json(&payload)
@@ -591,67 +827,125 @@ impl YouTube {
             .map_err(|e| {
                 UploadAbort::Failed(
                     Checkpoint::NoVideo,
-                    format!("failed to initiate resumable upload: {e}"),
+                    format!(
+                        "failed to initiate resumable upload: {}",
+                        sanitize_reqwest_error(e)
+                    ),
                 )
             })?;
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
+            let snippet = read_error_snippet(resp);
             return Err(UploadAbort::Failed(
                 Checkpoint::NoVideo,
-                format!("upload initiation failed with HTTP {status}: {body}"),
+                format!("upload initiation failed with HTTP {status}: {snippet}"),
             ));
         }
 
-        resp.headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-            .ok_or_else(|| {
-                UploadAbort::Failed(
-                    Checkpoint::NoVideo,
-                    "upload initiation response missing Location header".to_string(),
-                )
-            })
+        let loc_hdr = resp.headers().get(LOCATION).ok_or_else(|| {
+            UploadAbort::Failed(
+                Checkpoint::NoVideo,
+                "upload initiation response missing Location header".to_string(),
+            )
+        })?;
+
+        validate_location_header(loc_hdr, &self.upload_base_url)
+            .map_err(|e| UploadAbort::Failed(Checkpoint::NoVideo, e))
     }
 
-    fn set_thumbnail(&self, video_id: &str, thumb_path: &Path) -> Result<(), String> {
-        let bytes =
-            std::fs::read(thumb_path).map_err(|e| format!("failed to read thumbnail: {e}"))?;
-        let mime = thumbnail_mime_type(thumb_path);
-        let url = format!("{}/thumbnails/set", self.upload_base_url);
+    fn set_thumbnail(
+        &self,
+        video_id: &str,
+        thumb_path: &Path,
+        content_owner: Option<&str>,
+    ) -> Result<(), String> {
+        let mime = thumbnail_mime_type(thumb_path)?;
+        let file = File::open(thumb_path).map_err(|e| format!("failed to open thumbnail: {e}"))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("failed to read thumbnail metadata: {e}"))?
+            .len();
 
+        if file_len == 0 {
+            return Err("thumbnail file is empty".to_string());
+        }
+        if file_len > MAX_THUMBNAIL_BYTES {
+            return Err(format!(
+                "thumbnail file size {file_len} exceeds 2 MiB limit ({MAX_THUMBNAIL_BYTES} bytes)"
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        file.take(MAX_THUMBNAIL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("failed to read thumbnail: {e}"))?;
+        if bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+            return Err(format!(
+                "thumbnail file exceeded 2 MiB limit ({MAX_THUMBNAIL_BYTES} bytes) while reading"
+            ));
+        }
+
+        let mut url = self.upload_base_url.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| "invalid upload base URL".to_string())?;
+            segs.push("thumbnails");
+            segs.push("set");
+        }
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("videoId", video_id);
+            qp.append_pair("uploadType", "media");
+            if let Some(owner) = content_owner {
+                qp.append_pair("onBehalfOfContentOwner", owner);
+            }
+        }
+
+        let auth = self.auth_header()?;
         let resp = self
             .client
-            .post(&url)
-            .query(&[("videoId", video_id)])
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .post(url)
+            .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, mime)
             .body(bytes)
             .send()
-            .map_err(|e| format!("thumbnail upload request failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "thumbnail upload request failed: {}",
+                    sanitize_reqwest_error(e)
+                )
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
+            let snippet = read_error_snippet(resp);
             return Err(format!(
-                "thumbnail upload failed with HTTP {status}: {body}"
+                "thumbnail upload failed with HTTP {status}: {snippet}"
             ));
         }
-        Ok(())
+        validate_json_object_response(resp, "thumbnail upload")
     }
 
     /// Configures mid-roll ad slots via the YouTube Content ID API.
-    /// Returns `Ok(true)` if ad placement was skipped due to unavailable permission.
+    /// Returns `Ok(true)` only when permission is explicitly unavailable.
     fn configure_ads(&self, video_id: &str, submit: &Submit) -> Result<bool, String> {
-        let url = format!(
-            "{}/videoAdvertisingOptions/{video_id}",
-            self.partner_base_url
-        );
+        let mut url = self.partner_base_url.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| "invalid partner base URL".to_string())?;
+            segs.push("videoAdvertisingOptions");
+            segs.push(video_id);
+        }
+        if let Some(owner) = &submit.content_owner {
+            url.query_pairs_mut()
+                .append_pair("onBehalfOfContentOwner", owner);
+        }
+
         let payload = if submit.ad_timestamps.is_empty() {
             json!({
-                "adFormats": ["preroll", "midroll", "postroll"],
                 "autoGeneratedBreaks": true
             })
         } else {
@@ -666,66 +960,139 @@ impl YouTube {
                 })
                 .collect();
             json!({
-                "adFormats": ["preroll", "midroll", "postroll"],
                 "adBreaks": ad_breaks,
                 "autoGeneratedBreaks": false
             })
         };
 
-        let mut req = self
+        let auth = self.auth_header()?;
+        let resp = self
             .client
-            .put(&url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
-            .json(&payload);
-
-        if let Some(owner) = &submit.content_owner {
-            req = req.query(&[("onBehalfOfContentOwner", owner.as_str())]);
-        }
-
-        let resp = req
+            .patch(url)
+            .header(AUTHORIZATION, auth)
+            .json(&payload)
             .send()
-            .map_err(|e| format!("ad configuration request failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "ad configuration request failed: {}",
+                    sanitize_reqwest_error(e)
+                )
+            })?;
 
         let status = resp.status();
         if status.is_success() {
+            validate_json_object_response(resp, "ad configuration")?;
             return Ok(false);
         }
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+
+        let body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).unwrap_or_default();
+        if status == StatusCode::FORBIDDEN && is_explicit_ad_permission_denied(&body) {
             return Ok(true);
         }
 
-        let body = resp.text().unwrap_or_default();
+        let snippet = String::from_utf8_lossy(&body);
         Err(format!(
-            "ad configuration failed with HTTP {status}: {body}"
+            "ad configuration failed with HTTP {status}: {snippet}"
         ))
     }
 
-    fn set_visibility(&self, video_id: &str, visibility: Visibility) -> Result<(), String> {
-        let url = format!("{}/videos", self.api_base_url);
+    fn set_visibility(
+        &self,
+        video_id: &str,
+        visibility: Visibility,
+        content_owner: Option<&str>,
+    ) -> Result<(), String> {
+        let auth = self.auth_header()?;
+
+        // Read existing status via videos.list to preserve unrelated status fields.
+        let mut list_url = self.api_base_url.clone();
+        {
+            let mut segs = list_url
+                .path_segments_mut()
+                .map_err(|_| "invalid API base URL".to_string())?;
+            segs.push("videos");
+        }
+        {
+            let mut qp = list_url.query_pairs_mut();
+            qp.append_pair("part", "status");
+            qp.append_pair("id", video_id);
+            if let Some(owner) = content_owner {
+                qp.append_pair("onBehalfOfContentOwner", owner);
+            }
+        }
+
+        let list_resp = self
+            .client
+            .get(list_url)
+            .header(AUTHORIZATION, auth.clone())
+            .send()
+            .map_err(|e| format!("videos.list request failed: {}", sanitize_reqwest_error(e)))?;
+
+        let list_status = list_resp.status();
+        if !list_status.is_success() {
+            let snippet = read_error_snippet(list_resp);
+            return Err(format!(
+                "videos.list failed with HTTP {list_status}: {snippet}"
+            ));
+        }
+
+        let list_bytes = read_bounded_body(list_resp, MAX_JSON_RESPONSE_BYTES)?;
+        let list_parsed: VideosListResponse = serde_json::from_slice(&list_bytes)
+            .map_err(|e| format!("invalid videos.list JSON schema: {e}"))?;
+        let item = list_parsed
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| "videos.list returned no matching video item".to_string())?;
+
+        let mut status_obj = item
+            .get("status")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .ok_or_else(|| "videos.list item missing status object".to_string())?;
+        status_obj.insert("privacyStatus".to_string(), json!(visibility.as_str()));
+
+        let mut update_url = self.api_base_url.clone();
+        {
+            let mut segs = update_url
+                .path_segments_mut()
+                .map_err(|_| "invalid API base URL".to_string())?;
+            segs.push("videos");
+        }
+        {
+            let mut qp = update_url.query_pairs_mut();
+            qp.append_pair("part", "status");
+            if let Some(owner) = content_owner {
+                qp.append_pair("onBehalfOfContentOwner", owner);
+            }
+        }
+
         let payload = json!({
             "id": video_id,
-            "status": {
-                "privacyStatus": visibility.as_str()
-            }
+            "status": status_obj
         });
 
         let resp = self
             .client
-            .put(&url)
-            .query(&[("part", "status")])
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .put(update_url)
+            .header(AUTHORIZATION, auth)
             .json(&payload)
             .send()
-            .map_err(|e| format!("visibility update request failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "visibility update request failed: {}",
+                    sanitize_reqwest_error(e)
+                )
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
+            let snippet = read_error_snippet(resp);
             return Err(format!(
-                "visibility update failed with HTTP {status}: {body}"
+                "visibility update failed with HTTP {status}: {snippet}"
             ));
         }
-        Ok(())
+        validate_json_object_response(resp, "visibility update")
     }
 }
 
@@ -744,36 +1111,197 @@ pub fn studio_edit_url(video_id: &str) -> String {
     format!("https://studio.youtube.com/video/{video_id}/edit")
 }
 
-fn parse_acknowledged_bytes(
-    range_header: Option<&reqwest::header::HeaderValue>,
-    fallback: u64,
-) -> u64 {
-    let Some(val) = range_header.and_then(|v| v.to_str().ok()) else {
-        return fallback;
-    };
-    let trimmed = val.trim();
-    let Some(range_part) = trimmed.strip_prefix("bytes=") else {
-        return fallback;
-    };
-    let Some((_start, end_str)) = range_part.split_once('-') else {
-        return fallback;
-    };
-    end_str
-        .trim()
-        .parse::<u64>()
-        .map(|end| end + 1)
-        .unwrap_or(fallback)
+fn parse_base_url(raw: &str) -> Url {
+    let trimmed = raw.trim_end_matches('/');
+    Url::parse(trimmed).expect("invalid base URL")
 }
 
-fn parse_video_id_from_response(resp: reqwest::blocking::Response) -> Result<String, String> {
-    let body: Value = resp
-        .json()
-        .map_err(|e| format!("failed to parse upload completion JSON: {e}"))?;
-    body.get("id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .ok_or_else(|| "upload completion response missing video id".to_string())
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "[::1]" | "::1"))
+}
+
+fn validate_location_header(header_val: &HeaderValue, trusted_base: &Url) -> Result<Url, String> {
+    let raw = header_val
+        .to_str()
+        .map_err(|_| "Location header is not valid UTF-8".to_string())?
+        .trim();
+    if raw.is_empty() {
+        return Err("Location header is empty".to_string());
+    }
+
+    let resolved = trusted_base
+        .join(raw)
+        .map_err(|_| "Location header is not a valid URL".to_string())?;
+
+    if !resolved.username().is_empty() || resolved.password().is_some() {
+        return Err("Location URL must not contain userinfo".to_string());
+    }
+    if resolved.scheme() != trusted_base.scheme() {
+        return Err("Location URL scheme does not match trusted upload origin".to_string());
+    }
+    if !is_loopback_host(resolved.host_str()) && resolved.scheme() != "https" {
+        return Err("Location URL must use https for non-loopback hosts".to_string());
+    }
+    if resolved.origin() != trusted_base.origin() {
+        return Err("Location URL origin does not match trusted upload origin".to_string());
+    }
+
+    Ok(resolved)
+}
+
+fn is_ambiguous_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_BACKOFF))
+}
+
+fn parse_range_header(
+    range_header: Option<&HeaderValue>,
+    total_bytes: u64,
+) -> Result<Option<u64>, String> {
+    let Some(val) = range_header else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| "Range header is not valid UTF-8".to_string())?
+        .trim();
+    let range_part = s
+        .strip_prefix("bytes=")
+        .ok_or_else(|| "malformed Range header: missing bytes= prefix".to_string())?;
+    let (start_str, end_str) = range_part
+        .split_once('-')
+        .ok_or_else(|| "malformed Range header: missing dash".to_string())?;
+    if start_str != "0" {
+        return Err("malformed Range header: start offset must be 0".to_string());
+    }
+    let end = end_str
+        .parse::<u64>()
+        .map_err(|_| "malformed Range header: invalid end byte".to_string())?;
+    if end >= total_bytes {
+        return Err("malformed Range header: end byte exceeds total size".to_string());
+    }
+    let ack = end
+        .checked_add(1)
+        .ok_or_else(|| "malformed Range header: byte offset overflow".to_string())?;
+    Ok(Some(ack))
+}
+
+fn read_bounded_body(resp: Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read response body: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("response body exceeded {max_bytes} byte limit"));
+    }
+    Ok(buf)
+}
+
+fn read_error_snippet(resp: Response) -> String {
+    match read_bounded_body(resp, MAX_ERROR_BODY_BYTES) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => "<error body exceeded size limit>".to_string(),
+    }
+}
+
+fn sanitize_reqwest_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
+fn validate_json_object_response(resp: Response, context: &str) -> Result<(), String> {
+    let bytes = read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("{context} returned invalid JSON: {e}"))?;
+    if !val.is_object() {
+        return Err(format!("{context} response must be a JSON object"));
+    }
+    Ok(())
+}
+
+fn parse_video_id_from_response(
+    resp: Response,
+    expected_channel_id: &str,
+    abort_cp: Checkpoint,
+) -> Result<String, UploadAbort> {
+    let bytes = read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES)
+        .map_err(|e| UploadAbort::Failed(abort_cp.clone(), e))?;
+    let parsed: VideoInsertResponse = serde_json::from_slice(&bytes).map_err(|e| {
+        UploadAbort::Failed(
+            abort_cp.clone(),
+            format!("failed to parse upload completion JSON: {e}"),
+        )
+    })?;
+    if parsed.id.is_empty() {
+        return Err(UploadAbort::Failed(
+            abort_cp,
+            "upload completion response missing video id".to_string(),
+        ));
+    }
+    if !expected_channel_id.is_empty()
+        && let Some(actual_channel) = parsed.snippet.and_then(|s| s.channel_id)
+        && actual_channel != expected_channel_id
+    {
+        return Err(UploadAbort::Failed(
+            Checkpoint::Unconfirmed,
+            format!(
+                "uploaded video channel mismatch: expected {expected_channel_id}, got {actual_channel}"
+            ),
+        ));
+    }
+    Ok(parsed.id)
+}
+
+fn is_explicit_ad_permission_denied(body: &[u8]) -> bool {
+    let Ok(envelope) = serde_json::from_slice::<GoogleErrorEnvelope>(body) else {
+        return false;
+    };
+    let Some(err_body) = envelope.error else {
+        return false;
+    };
+
+    let has_quota_reason = err_body.errors.iter().any(|e| {
+        matches!(
+            e.reason.as_deref(),
+            Some(
+                "quotaExceeded"
+                    | "dailyLimitExceeded"
+                    | "rateLimitExceeded"
+                    | "userRateLimitExceeded"
+            )
+        )
+    });
+    if has_quota_reason {
+        return false;
+    }
+
+    let has_permission_reason = err_body.errors.iter().any(|e| {
+        matches!(
+            e.reason.as_deref(),
+            Some(
+                "forbidden"
+                    | "insufficientPermissions"
+                    | "insufficient_permissions"
+                    | "permissionDenied"
+                    | "notAuthorized"
+                    | "accessNotConfigured"
+                    | "accountNotAuthorized"
+                    | "channelNotLinked"
+                    | "contentOwnerNotAuthorized"
+            )
+        )
+    });
+
+    has_permission_reason || err_body.status.as_deref() == Some("PERMISSION_DENIED")
 }
 
 fn video_mime_type(path: &Path) -> &'static str {
@@ -792,17 +1320,19 @@ fn video_mime_type(path: &Path) -> &'static str {
     }
 }
 
-fn thumbnail_mime_type(path: &Path) -> &'static str {
+fn thumbnail_mime_type(path: &Path) -> Result<&'static str, String> {
     match path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        _ => "application/octet-stream",
+        Some("jpg" | "jpeg") => Ok("image/jpeg"),
+        Some("png") => Ok("image/png"),
+        other => Err(format!(
+            "unsupported thumbnail format {:?}; expected jpg, jpeg, or png",
+            other.unwrap_or("")
+        )),
     }
 }
 
@@ -851,16 +1381,13 @@ mod tests {
             let requests_clone = Arc::clone(&requests);
 
             let handle = thread::spawn(move || {
-                let mut idx = 0usize;
-                for stream in listener.incoming() {
+                for (idx, stream) in listener.incoming().enumerate() {
                     let Ok(stream) = stream else { break };
                     let req = read_http_request(&stream);
                     let action = {
                         let mut guard = requests_clone.lock().unwrap();
-                        let current_idx = idx;
-                        idx += 1;
                         guard.push(req.clone());
-                        handler(&req, current_idx)
+                        handler(&req, idx)
                     };
                     write_http_action(stream, action);
                 }
@@ -1007,10 +1534,21 @@ mod tests {
             title: "Test Video".to_string(),
             description: "Test Description".to_string(),
             channel_id: "UC_TEST_CHANNEL".to_string(),
+            category_id: Some("20".to_string()),
             visibility: Visibility::Public,
             ad_timestamps: vec![120, 360],
             content_owner: Some("OWNER_123".to_string()),
         }
+    }
+
+    fn test_client(base_url: &str) -> YouTube {
+        YouTube::with_base_urls(
+            "test-token",
+            format!("{base_url}/upload"),
+            format!("{base_url}/api"),
+            format!("{base_url}/partner"),
+        )
+        .with_retry_base_delay(Duration::from_millis(1))
     }
 
     #[test]
@@ -1027,13 +1565,13 @@ mod tests {
         let server = MockServer::start(Arc::new(move |req, _idx| {
             let base = url_holder_for_handler.lock().unwrap().clone();
             if req.method == "POST"
-                && req
-                    .target
-                    .starts_with("/upload/videos?uploadType=resumable")
+                && req.target
+                    == "/upload/videos?uploadType=resumable&part=snippet%2Cstatus&onBehalfOfContentOwner=OWNER_123&onBehalfOfContentOwnerChannel=UC_TEST_CHANNEL"
             {
                 let init_json: Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(init_json["status"]["privacyStatus"], "private");
-                assert_eq!(init_json["snippet"]["channelId"], "UC_TEST_CHANNEL");
+                assert_eq!(init_json["snippet"]["categoryId"], "20");
+                assert!(init_json["snippet"].get("channelId").is_none());
                 return MockAction::Respond {
                     status: 200,
                     reason: "OK",
@@ -1061,10 +1599,14 @@ mod tests {
                     status: 201,
                     reason: "Created",
                     headers: vec![("Content-Type".to_string(), "application/json".to_string())],
-                    body: r#"{"id":"vid_abc123"}"#.to_string(),
+                    body: r#"{"id":"vid_abc123","snippet":{"channelId":"UC_TEST_CHANNEL"}}"#
+                        .to_string(),
                 };
             }
-            if req.method == "POST" && req.target == "/upload/thumbnails/set?videoId=vid_abc123" {
+            if req.method == "POST"
+                && req.target
+                    == "/upload/thumbnails/set?videoId=vid_abc123&uploadType=media&onBehalfOfContentOwner=OWNER_123"
+            {
                 assert_eq!(req.headers.get("content-type").unwrap(), "image/jpeg");
                 assert_eq!(req.body, b"jpeg-bytes");
                 return MockAction::Respond {
@@ -1074,12 +1616,13 @@ mod tests {
                     body: "{}".to_string(),
                 };
             }
-            if req.method == "PUT"
+            if req.method == "PATCH"
                 && req.target
                     == "/partner/videoAdvertisingOptions/vid_abc123?onBehalfOfContentOwner=OWNER_123"
             {
                 let ads_json: Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(ads_json["autoGeneratedBreaks"], false);
+                assert!(ads_json.get("adFormats").is_none());
                 assert_eq!(ads_json["adBreaks"][0]["position"], "midroll");
                 assert_eq!(ads_json["adBreaks"][0]["midrollSeconds"], 120);
                 assert_eq!(ads_json["adBreaks"][1]["midrollSeconds"], 360);
@@ -1090,10 +1633,25 @@ mod tests {
                     body: "{}".to_string(),
                 };
             }
-            if req.method == "PUT" && req.target == "/api/videos?part=status" {
+            if req.method == "GET"
+                && req.target
+                    == "/api/videos?part=status&id=vid_abc123&onBehalfOfContentOwner=OWNER_123"
+            {
+                return MockAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![],
+                    body: r#"{"items":[{"id":"vid_abc123","status":{"privacyStatus":"private","embeddable":true,"selfDeclaredMadeForKids":false}}]}"#.to_string(),
+                };
+            }
+            if req.method == "PUT"
+                && req.target == "/api/videos?part=status&onBehalfOfContentOwner=OWNER_123"
+            {
                 let vis_json: Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(vis_json["id"], "vid_abc123");
                 assert_eq!(vis_json["status"]["privacyStatus"], "public");
+                assert_eq!(vis_json["status"]["embeddable"], true);
+                assert_eq!(vis_json["status"]["selfDeclaredMadeForKids"], false);
                 return MockAction::Respond {
                     status: 200,
                     reason: "OK",
@@ -1106,14 +1664,7 @@ mod tests {
 
         *server_url_holder.lock().unwrap() = server.base_url.clone();
 
-        let yt = YouTube::with_base_urls(
-            "test-token",
-            format!("{}/upload", server.base_url),
-            format!("{}/api", server.base_url),
-            format!("{}/partner", server.base_url),
-        )
-        .with_chunk_size(CHUNK_GRANULARITY);
-
+        let yt = test_client(&server.base_url).with_chunk_size(CHUNK_GRANULARITY);
         let mut hooks = RecordingHooks::new();
         let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut hooks);
 
@@ -1133,9 +1684,11 @@ mod tests {
                 (total, total),
             ]
         );
+        // Unconfirmed is persisted before final PUT, followed by Video stages.
         assert_eq!(
             hooks.checkpoints,
             vec![
+                Checkpoint::Unconfirmed,
                 Checkpoint::Video {
                     video_id: "vid_abc123".to_string(),
                     next_stage: Stage::Thumbnail,
@@ -1185,7 +1738,6 @@ mod tests {
             if req.method == "PUT" && req.target == "/upload/session/sess_drop" {
                 let cr = req.headers.get("content-range").unwrap();
                 if cr.starts_with("bytes 0-") {
-                    // Simulate disconnect on first chunk attempt, though server persisted half!
                     let mut dropped = dropped_for_handler.lock().unwrap();
                     if !*dropped {
                         *dropped = true;
@@ -1193,7 +1745,6 @@ mod tests {
                     }
                 }
                 if cr.starts_with("bytes */") {
-                    // Server reports 100 bytes acknowledged
                     return MockAction::Respond {
                         status: 308,
                         reason: "Resume Incomplete",
@@ -1213,7 +1764,6 @@ mod tests {
                         body: String::new(),
                     };
                 }
-                // Final remaining bytes
                 assert_eq!(req.body.len(), CHUNK_GRANULARITY - 36);
                 return MockAction::Respond {
                     status: 200,
@@ -1222,7 +1772,8 @@ mod tests {
                     body: r#"{"id":"vid_resumed"}"#.to_string(),
                 };
             }
-            if req.method == "PUT" && req.target == "/partner/videoAdvertisingOptions/vid_resumed" {
+            if req.method == "PATCH" && req.target == "/partner/videoAdvertisingOptions/vid_resumed"
+            {
                 return MockAction::Respond {
                     status: 200,
                     reason: "OK",
@@ -1235,14 +1786,7 @@ mod tests {
 
         *server_url_holder.lock().unwrap() = server.base_url.clone();
 
-        let yt = YouTube::with_base_urls(
-            "test-token",
-            format!("{}/upload", server.base_url),
-            format!("{}/api", server.base_url),
-            format!("{}/partner", server.base_url),
-        )
-        .with_chunk_size(CHUNK_GRANULARITY);
-
+        let yt = test_client(&server.base_url).with_chunk_size(CHUNK_GRANULARITY);
         let mut hooks = RecordingHooks::new();
         let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut hooks);
 
@@ -1258,13 +1802,15 @@ mod tests {
     }
 
     #[test]
-    fn ads_auto_generated_when_empty_and_skipped_on_403() {
-        let video_path = write_temp_file("small.mp4", b"small-video");
+    fn ads_permission_denied_skips_while_401_and_quota_yield_partial() {
+        let video_path = write_temp_file("ads.mp4", b"small-video");
         let mut submit = sample_submit(video_path, None);
         submit.ad_timestamps.clear();
         submit.visibility = Visibility::Unlisted;
         submit.content_owner = None;
 
+        let ad_mode = Arc::new(Mutex::new("forbidden_permission"));
+        let ad_mode_handler = Arc::clone(&ad_mode);
         let server_url_holder = Arc::new(Mutex::new(String::new()));
         let url_holder_for_handler = Arc::clone(&server_url_holder);
 
@@ -1283,23 +1829,47 @@ mod tests {
                     status: 201,
                     reason: "Created",
                     headers: vec![],
-                    body: r#"{"id":"vid_noads"}"#.to_string(),
+                    body: r#"{"id":"vid_ads"}"#.to_string(),
                 };
             }
-            if req.method == "PUT" && req.target == "/partner/videoAdvertisingOptions/vid_noads" {
+            if req.method == "PATCH" && req.target == "/partner/videoAdvertisingOptions/vid_ads" {
                 let ads_json: Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(ads_json["autoGeneratedBreaks"], true);
                 assert!(ads_json.get("adBreaks").is_none());
+                assert!(ads_json.get("adFormats").is_none());
+
+                return match *ad_mode_handler.lock().unwrap() {
+                    "forbidden_permission" => MockAction::Respond {
+                        status: 403,
+                        reason: "Forbidden",
+                        headers: vec![],
+                        body: r#"{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"}]}}"#.to_string(),
+                    },
+                    "forbidden_quota" => MockAction::Respond {
+                        status: 403,
+                        reason: "Forbidden",
+                        headers: vec![],
+                        body: r#"{"error":{"code":403,"errors":[{"reason":"quotaExceeded"}]}}"#.to_string(),
+                    },
+                    "unauthorized" => MockAction::Respond {
+                        status: 401,
+                        reason: "Unauthorized",
+                        headers: vec![],
+                        body: r#"{"error":{"code":401,"errors":[{"reason":"authError"}]}}"#.to_string(),
+                    },
+                    _ => unreachable!(),
+                };
+            }
+            if req.method == "GET" && req.target == "/api/videos?part=status&id=vid_ads" {
                 return MockAction::Respond {
-                    status: 403,
-                    reason: "Forbidden",
+                    status: 200,
+                    reason: "OK",
                     headers: vec![],
-                    body: "insufficient permissions".to_string(),
+                    body: r#"{"items":[{"id":"vid_ads","status":{"privacyStatus":"private"}}]}"#
+                        .to_string(),
                 };
             }
             if req.method == "PUT" && req.target == "/api/videos?part=status" {
-                let vis_json: Value = serde_json::from_slice(&req.body).unwrap();
-                assert_eq!(vis_json["status"]["privacyStatus"], "unlisted");
                 return MockAction::Respond {
                     status: 200,
                     reason: "OK",
@@ -1311,211 +1881,96 @@ mod tests {
         }));
 
         *server_url_holder.lock().unwrap() = server.base_url.clone();
+        let yt = test_client(&server.base_url);
 
-        let yt = YouTube::with_base_urls(
-            "test-token",
-            format!("{}/upload", server.base_url),
-            format!("{}/api", server.base_url),
-            format!("{}/partner", server.base_url),
-        );
-
+        // 1. Explicit insufficientPermissions -> skips ads & completes
         let mut hooks = RecordingHooks::new();
-        let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut hooks);
-
+        let ok_outcome = yt.run(&submit, Checkpoint::NoVideo, &mut hooks);
         assert_eq!(
-            outcome,
+            ok_outcome,
             Outcome::Complete {
-                video_id: "vid_noads".to_string(),
-                studio_url: "https://studio.youtube.com/video/vid_noads/edit".to_string(),
+                video_id: "vid_ads".to_string(),
+                studio_url: "https://studio.youtube.com/video/vid_ads/edit".to_string(),
                 ads_skipped: true,
             }
         );
-    }
 
-    #[test]
-    fn partial_success_and_resume_from_video_checkpoint() {
-        let video_path = write_temp_file("partial.mp4", b"video-data");
-        let thumb_path = write_temp_file("partial.png", b"png-data");
-        let submit = sample_submit(video_path, Some(thumb_path));
-
-        let fail_ads = Arc::new(Mutex::new(true));
-        let fail_ads_flag = Arc::clone(&fail_ads);
-        let server_url_holder = Arc::new(Mutex::new(String::new()));
-        let url_holder_for_handler = Arc::clone(&server_url_holder);
-
-        let server = MockServer::start(Arc::new(move |req, _idx| {
-            let base = url_holder_for_handler.lock().unwrap().clone();
-            if req.method == "POST" && req.target.starts_with("/upload/videos") {
-                return MockAction::Respond {
-                    status: 200,
-                    reason: "OK",
-                    headers: vec![("Location".to_string(), format!("{base}/upload/s2"))],
-                    body: String::new(),
-                };
-            }
-            if req.method == "PUT" && req.target == "/upload/s2" {
-                return MockAction::Respond {
-                    status: 201,
-                    reason: "Created",
-                    headers: vec![],
-                    body: r#"{"id":"vid_partial"}"#.to_string(),
-                };
-            }
-            if req.method == "POST" && req.target.starts_with("/upload/thumbnails/set") {
-                return MockAction::Respond {
-                    status: 200,
-                    reason: "OK",
-                    headers: vec![],
-                    body: "{}".to_string(),
-                };
-            }
-            if req.method == "PUT" && req.target.starts_with("/partner/videoAdvertisingOptions/") {
-                if *fail_ads_flag.lock().unwrap() {
-                    return MockAction::Respond {
-                        status: 500,
-                        reason: "Internal Server Error",
-                        headers: vec![],
-                        body: "backend error".to_string(),
-                    };
-                }
-                return MockAction::Respond {
-                    status: 200,
-                    reason: "OK",
-                    headers: vec![],
-                    body: "{}".to_string(),
-                };
-            }
-            if req.method == "PUT" && req.target == "/api/videos?part=status" {
-                return MockAction::Respond {
-                    status: 200,
-                    reason: "OK",
-                    headers: vec![],
-                    body: "{}".to_string(),
-                };
-            }
-            panic!("unexpected request: {} {}", req.method, req.target);
-        }));
-
-        *server_url_holder.lock().unwrap() = server.base_url.clone();
-
-        let yt = YouTube::with_base_urls(
-            "test-token",
-            format!("{}/upload", server.base_url),
-            format!("{}/api", server.base_url),
-            format!("{}/partner", server.base_url),
-        );
-
-        let mut hooks = RecordingHooks::new();
-        let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut hooks);
-
-        let partial_cp = match outcome {
+        // 2. 403 quotaExceeded -> Partial (does NOT skip!)
+        *ad_mode.lock().unwrap() = "forbidden_quota";
+        let quota_outcome = yt.run(&submit, Checkpoint::NoVideo, &mut RecordingHooks::new());
+        assert!(matches!(
+            quota_outcome,
             Outcome::Partial {
-                video_id,
-                studio_url,
-                checkpoint,
+                checkpoint: Checkpoint::Video {
+                    next_stage: Stage::Ads,
+                    ads_skipped: false,
+                    ..
+                },
                 ..
-            } => {
-                assert_eq!(video_id, "vid_partial");
-                assert_eq!(
-                    studio_url,
-                    "https://studio.youtube.com/video/vid_partial/edit"
-                );
-                assert_eq!(
-                    checkpoint,
-                    Checkpoint::Video {
-                        video_id: "vid_partial".to_string(),
-                        next_stage: Stage::Ads,
-                        ads_skipped: false,
-                    }
-                );
-                checkpoint
             }
-            other => panic!("expected Partial, got {other:?}"),
-        };
+        ));
 
-        // Retry from checkpoint: should not re-upload video or thumbnail
-        *fail_ads.lock().unwrap() = false;
-        let req_count_before = server.requests().len();
-        let mut retry_hooks = RecordingHooks::new();
-        let retry_outcome = yt.run(&submit, partial_cp, &mut retry_hooks);
-
-        assert_eq!(
-            retry_outcome,
-            Outcome::Complete {
-                video_id: "vid_partial".to_string(),
-                studio_url: "https://studio.youtube.com/video/vid_partial/edit".to_string(),
-                ads_skipped: false,
+        // 3. 401 Unauthorized -> Partial (does NOT skip!)
+        *ad_mode.lock().unwrap() = "unauthorized";
+        let auth_outcome = yt.run(&submit, Checkpoint::NoVideo, &mut RecordingHooks::new());
+        assert!(matches!(
+            auth_outcome,
+            Outcome::Partial {
+                checkpoint: Checkpoint::Video {
+                    next_stage: Stage::Ads,
+                    ads_skipped: false,
+                    ..
+                },
+                ..
             }
-        );
-        let new_reqs = &server.requests()[req_count_before..];
-        assert_eq!(new_reqs.len(), 2);
-        assert!(
-            new_reqs[0]
-                .target
-                .starts_with("/partner/videoAdvertisingOptions/")
-        );
-        assert_eq!(new_reqs[1].target, "/api/videos?part=status");
+        ));
     }
 
     #[test]
-    fn conservative_creation_classification_on_final_chunk_disconnect() {
-        let video_path = write_temp_file("unconfirmed.mp4", b"final-bytes");
+    fn security_rejects_untrusted_location_origin_and_sanitizes_errors() {
+        let video_path = write_temp_file("sec.mp4", b"sec-video");
         let submit = sample_submit(video_path, None);
 
-        let server_url_holder = Arc::new(Mutex::new(String::new()));
-        let url_holder_for_handler = Arc::clone(&server_url_holder);
+        let evil_server = MockServer::start(Arc::new(|_req, _idx| MockAction::Respond {
+            status: 200,
+            reason: "OK",
+            headers: vec![],
+            body: r#"{"id":"should_not_happen"}"#.to_string(),
+        }));
+        let evil_url = evil_server.base_url.clone();
 
         let server = MockServer::start(Arc::new(move |req, _idx| {
-            let base = url_holder_for_handler.lock().unwrap().clone();
             if req.method == "POST" && req.target.starts_with("/upload/videos") {
                 return MockAction::Respond {
                     status: 200,
                     reason: "OK",
-                    headers: vec![("Location".to_string(), format!("{base}/upload/s3"))],
+                    headers: vec![("Location".to_string(), format!("{evil_url}/steal"))],
                     body: String::new(),
                 };
-            }
-            if req.method == "PUT" && req.target == "/upload/s3" {
-                return MockAction::DropConnection;
             }
             panic!("unexpected request: {} {}", req.method, req.target);
         }));
 
-        *server_url_holder.lock().unwrap() = server.base_url.clone();
+        let yt = test_client(&server.base_url);
+        let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut RecordingHooks::new());
 
-        let yt = YouTube::with_base_urls(
-            "test-token",
-            format!("{}/upload", server.base_url),
-            format!("{}/api", server.base_url),
-            format!("{}/partner", server.base_url),
-        );
-
-        let mut hooks = RecordingHooks::new();
-        let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut hooks);
         assert!(matches!(
             outcome,
             Outcome::Failed {
-                checkpoint: Checkpoint::Unconfirmed,
+                checkpoint: Checkpoint::NoVideo,
                 ..
             }
         ));
-
-        // Running with Checkpoint::Unconfirmed must refuse to re-upload
-        let mut retry_hooks = RecordingHooks::new();
-        let retry_outcome = yt.run(&submit, Checkpoint::Unconfirmed, &mut retry_hooks);
-        assert!(matches!(
-            retry_outcome,
-            Outcome::Failed {
-                checkpoint: Checkpoint::Unconfirmed,
-                ..
-            }
-        ));
+        assert!(
+            evil_server.requests().is_empty(),
+            "auth token must never be sent to untrusted Location origin"
+        );
     }
 
     #[test]
-    fn cancellation_before_final_chunk_and_after_creation() {
-        let video_bytes = vec![9u8; CHUNK_GRANULARITY + 10];
-        let video_path = write_temp_file("cancel.mp4", &video_bytes);
+    fn rejects_malformed_range_headers() {
+        let video_bytes = vec![1u8; CHUNK_GRANULARITY + 10];
+        let video_path = write_temp_file("bad_range.mp4", &video_bytes);
         let submit = sample_submit(video_path, None);
 
         let server_url_holder = Arc::new(Mutex::new(String::new()));
@@ -1527,28 +1982,17 @@ mod tests {
                 return MockAction::Respond {
                     status: 200,
                     reason: "OK",
-                    headers: vec![("Location".to_string(), format!("{base}/upload/s4"))],
+                    headers: vec![("Location".to_string(), format!("{base}/upload/s_range"))],
                     body: String::new(),
                 };
             }
-            if req.method == "PUT" && req.target == "/upload/s4" {
-                let cr = req.headers.get("content-range").unwrap();
-                if cr.starts_with("bytes 0-") {
-                    return MockAction::Respond {
-                        status: 308,
-                        reason: "Resume Incomplete",
-                        headers: vec![(
-                            "Range".to_string(),
-                            format!("bytes=0-{}", CHUNK_GRANULARITY - 1),
-                        )],
-                        body: String::new(),
-                    };
-                }
+            if req.method == "PUT" && req.target == "/upload/s_range" {
                 return MockAction::Respond {
-                    status: 201,
-                    reason: "Created",
-                    headers: vec![],
-                    body: r#"{"id":"vid_cancelled_after"}"#.to_string(),
+                    status: 308,
+                    reason: "Resume Incomplete",
+                    // Non-zero start is invalid
+                    headers: vec![("Range".to_string(), "bytes=10-100".to_string())],
+                    body: String::new(),
                 };
             }
             panic!("unexpected request: {} {}", req.method, req.target);
@@ -1556,44 +2000,147 @@ mod tests {
 
         *server_url_holder.lock().unwrap() = server.base_url.clone();
 
-        let yt = YouTube::with_base_urls(
-            "test-token",
-            format!("{}/upload", server.base_url),
-            format!("{}/api", server.base_url),
-            format!("{}/partner", server.base_url),
-        )
-        .with_chunk_size(CHUNK_GRANULARITY);
+        let yt = test_client(&server.base_url).with_chunk_size(CHUNK_GRANULARITY);
+        let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut RecordingHooks::new());
 
-        // Cancel after first chunk progress (0 and chunk1 -> len 2)
-        let mut cancel_mid_hooks = RecordingHooks::new();
-        cancel_mid_hooks.cancel_after_progress = Some(2);
-        let mid_outcome = yt.run(&submit, Checkpoint::NoVideo, &mut cancel_mid_hooks);
-        assert_eq!(
-            mid_outcome,
-            Outcome::Cancelled {
+        assert!(matches!(
+            outcome,
+            Outcome::Failed {
                 checkpoint: Checkpoint::NoVideo,
-                video_id: None,
-                studio_url: None,
+                ..
             }
-        );
+        ));
+    }
 
-        // Cancel after video creation checkpoint
-        let mut cancel_post_hooks = RecordingHooks::new();
-        cancel_post_hooks.cancel_after_checkpoints = Some(1);
-        let post_outcome = yt.run(&submit, Checkpoint::NoVideo, &mut cancel_post_hooks);
-        assert_eq!(
-            post_outcome,
-            Outcome::Cancelled {
-                checkpoint: Checkpoint::Video {
-                    video_id: "vid_cancelled_after".to_string(),
-                    next_stage: Stage::Ads,
-                    ads_skipped: false,
-                },
-                video_id: Some("vid_cancelled_after".to_string()),
-                studio_url: Some(
-                    "https://studio.youtube.com/video/vid_cancelled_after/edit".to_string()
-                ),
+    #[test]
+    fn durable_final_chunk_408_reconciles_and_visibility_failure_yields_partial() {
+        let video_path = write_temp_file("final_408.mp4", b"final-bytes");
+        let submit = sample_submit(video_path, None);
+
+        let server_url_holder = Arc::new(Mutex::new(String::new()));
+        let url_holder_for_handler = Arc::clone(&server_url_holder);
+
+        let server = MockServer::start(Arc::new(move |req, _idx| {
+            let base = url_holder_for_handler.lock().unwrap().clone();
+            if req.method == "POST" && req.target.starts_with("/upload/videos") {
+                return MockAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Location".to_string(), format!("{base}/upload/s_408"))],
+                    body: String::new(),
+                };
             }
-        );
+            if req.method == "PUT" && req.target == "/upload/s_408" {
+                let cr = req.headers.get("content-range").unwrap();
+                if cr.starts_with("bytes */") {
+                    return MockAction::Respond {
+                        status: 201,
+                        reason: "Created",
+                        headers: vec![],
+                        body: r#"{"id":"vid_408_ok"}"#.to_string(),
+                    };
+                }
+                return MockAction::Respond {
+                    status: 408,
+                    reason: "Request Timeout",
+                    headers: vec![],
+                    body: String::new(),
+                };
+            }
+            if req.method == "PATCH" && req.target.starts_with("/partner/videoAdvertisingOptions/")
+            {
+                return MockAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![],
+                    body: "{}".to_string(),
+                };
+            }
+            if req.method == "GET" && req.target.starts_with("/api/videos") {
+                return MockAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![],
+                    body: r#"{"items":[{"id":"vid_408_ok","status":{"privacyStatus":"private"}}]}"#
+                        .to_string(),
+                };
+            }
+            if req.method == "PUT" && req.target.starts_with("/api/videos") {
+                return MockAction::Respond {
+                    status: 500,
+                    reason: "Internal Server Error",
+                    headers: vec![],
+                    body: "visibility error".to_string(),
+                };
+            }
+            panic!("unexpected request: {} {}", req.method, req.target);
+        }));
+
+        *server_url_holder.lock().unwrap() = server.base_url.clone();
+
+        let yt = test_client(&server.base_url);
+        let mut hooks = RecordingHooks::new();
+        let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut hooks);
+
+        assert_eq!(hooks.checkpoints[0], Checkpoint::Unconfirmed);
+        assert!(matches!(
+            outcome,
+            Outcome::Partial {
+                ref video_id,
+                checkpoint: Checkpoint::Video {
+                    next_stage: Stage::Visibility,
+                    ads_skipped: false,
+                    ..
+                },
+                ..
+            } if video_id == "vid_408_ok"
+        ));
+    }
+
+    #[test]
+    fn thumbnail_rejects_oversized_or_unsupported_format_as_partial() {
+        let video_path = write_temp_file("vid_thumb.mp4", b"video");
+        let big_thumb = write_temp_file("big.png", &vec![0u8; (MAX_THUMBNAIL_BYTES as usize) + 1]);
+        let submit = sample_submit(video_path, Some(big_thumb));
+
+        let server_url_holder = Arc::new(Mutex::new(String::new()));
+        let url_holder_for_handler = Arc::clone(&server_url_holder);
+
+        let server = MockServer::start(Arc::new(move |req, _idx| {
+            let base = url_holder_for_handler.lock().unwrap().clone();
+            if req.method == "POST" && req.target.starts_with("/upload/videos") {
+                return MockAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Location".to_string(), format!("{base}/upload/s_t"))],
+                    body: String::new(),
+                };
+            }
+            if req.method == "PUT" && req.target == "/upload/s_t" {
+                return MockAction::Respond {
+                    status: 201,
+                    reason: "Created",
+                    headers: vec![],
+                    body: r#"{"id":"vid_thumb_fail"}"#.to_string(),
+                };
+            }
+            panic!("unexpected request: {} {}", req.method, req.target);
+        }));
+
+        *server_url_holder.lock().unwrap() = server.base_url.clone();
+
+        let yt = test_client(&server.base_url);
+        let outcome = yt.run(&submit, Checkpoint::NoVideo, &mut RecordingHooks::new());
+        assert!(matches!(
+            outcome,
+            Outcome::Partial {
+                ref video_id,
+                checkpoint: Checkpoint::Video {
+                    next_stage: Stage::Thumbnail,
+                    ..
+                },
+                ..
+            } if video_id == "vid_thumb_fail"
+        ));
     }
 }
