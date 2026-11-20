@@ -26,7 +26,7 @@ $SPOUT_HOME/
 
 Create a Google Cloud Desktop OAuth client for an **External** audience, add your test Google accounts during development, and save the client JSON to `$SPOUT_HOME/youtube-client.json` (or point `SPOUT_YOUTUBE_CLIENT_FILE` at the file). Both Google's `{"installed": {...}}` format and flat `{"client_id": ..., "client_secret": ...}` JSON are supported.
 
-OAuth login, token refresh, and channel discovery (`auth login`, `auth list`, and token refresh during uploads) use `auth_uri`, `token_uri`, and `youtube_api_base` from the client JSON file.
+Browser login, YouTube channel discovery during login, and token refresh use the endpoints configured in the client JSON file. `spout auth list` reads the saved channel records from the local database.
 
 ## Optional Partner Configuration
 
@@ -86,7 +86,7 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 ## Known v1 Runtime Limits
 
 - **Platform scope**: Only YouTube is supported in v1; YouTube Shorts-specific compatibility and verification are out of scope.
-- **Reboots**: Background job history and checkpoints persist across reboots (unfinished running jobs are marked `interrupted`), while resuming an in-flight resumable HTTP upload session byte offset across process restarts or reboots is deferred (`Retry` re-uploads if no video ID was confirmed yet, or resumes from post-upload stages once a video ID exists).
+- **Reboots.** Job history and checkpoints persist across reboots. Unfinished running jobs are marked `interrupted`, and in-flight HTTP upload sessions do not resume across process restarts. Retrying a job uploads the file again if Spout confirmed that no video was created, or resumes pending post-upload settings if the video ID is known. If creation is unconfirmed, check YouTube Studio first, then retry with `--confirmed-no-video` or `--verified-video-id <VIDEO_ID>` based on what you find.
 - **Queue concurrency**: Background jobs execute serially in submission order on a single host; foreground uploads can run concurrently alongside the background queue.
 - **Local key security**: Anyone with access to both `tokens.db` and `token.key` can decrypt stored OAuth tokens.
 - **Wrong-channel blocks**: If a created or resumed video belongs to a different channel than the job's bound channel ID, the job is recorded with queue status `failed`, preserves `video_id` (`creation.state = "known"`), marks `blocked: true` (and `Checkpoint::Blocked`) in CLI output/results, and refuses all further retries or post-upload mutations.
