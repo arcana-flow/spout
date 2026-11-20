@@ -2067,7 +2067,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = env::temp_dir().join(format!("spout-auth-test-{name}-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
+        ensure_state_dir(&dir).unwrap();
         dir
     }
 
@@ -2251,12 +2251,16 @@ mod tests {
         // Key file with extra byte must be rejected cleanly.
         let bad_dir = temp_dir("bad-key-len");
         let bad_key = bad_dir.join(KEY_FILE_NAME);
-        fs::write(&bad_key, [9u8; KEY_LEN + 1]).unwrap();
+        let mut bad_file = create_restricted_temp_key_file(&bad_key).unwrap();
+        bad_file.write_all(&[9u8; KEY_LEN + 1]).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bad_key, fs::Permissions::from_mode(0o600)).unwrap();
+            bad_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
         }
+        drop(bad_file);
         assert!(matches!(load_key(&bad_dir), Err(AuthError::Crypto(_))));
         let _ = fs::remove_dir_all(&bad_dir);
 
