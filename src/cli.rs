@@ -1,0 +1,619 @@
+use std::fmt;
+use std::fs::{self, Metadata};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+
+/// Top-level CLI definition for Spout.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(name = "spout", about = "Upload videos to video platforms")]
+pub struct Cli {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level Spout subcommands.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// Manage platform channel authorizations.
+    Auth(AuthArgs),
+
+    /// Upload a video to a target platform channel.
+    Upload(UploadArgs),
+
+    /// List, inspect, wait for, cancel, or retry upload jobs.
+    Jobs(JobsArgs),
+
+    /// Internal detached OAuth callback worker.
+    #[command(name = "_auth-worker", hide = true)]
+    AuthWorker,
+
+    /// Internal detached background upload queue worker.
+    #[command(name = "_queue-worker", hide = true)]
+    QueueWorker,
+}
+
+/// Arguments for `spout auth`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct AuthArgs {
+    #[command(subcommand)]
+    pub command: AuthCommand,
+}
+
+/// Subcommands under `spout auth`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AuthCommand {
+    /// Authorize a channel via browser OAuth.
+    Login,
+
+    /// List authorized channels.
+    List,
+}
+
+/// Supported upload platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    #[default]
+    #[value(name = "youtube")]
+    YouTube,
+}
+
+/// Target audience visibility for an uploaded video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Private,
+    Unlisted,
+    Public,
+}
+
+/// Arguments for `spout upload`.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Serialize, Deserialize)]
+pub struct UploadArgs {
+    /// Path to the video file to upload.
+    #[arg(value_name = "VIDEO")]
+    pub video: PathBuf,
+
+    /// Target platform.
+    #[arg(long, value_enum, default_value_t = Platform::YouTube)]
+    pub platform: Platform,
+
+    /// Target channel name or ID.
+    #[arg(long, value_name = "NAME_OR_ID")]
+    pub channel: Option<String>,
+
+    /// Video title.
+    #[arg(long)]
+    pub title: Option<String>,
+
+    /// Video description.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Target visibility after upload settings complete.
+    #[arg(long, value_enum, default_value_t = Visibility::Private)]
+    pub visibility: Visibility,
+
+    /// Path to a custom thumbnail image.
+    #[arg(long)]
+    pub thumbnail: Option<PathBuf>,
+
+    /// Mid-roll ad slot timestamp in seconds (repeatable).
+    #[arg(long = "ad-slot", value_name = "SECONDS")]
+    pub ad_slots: Vec<u64>,
+
+    /// Content owner ID for advertising settings.
+    #[arg(long = "content-owner")]
+    pub content_owner: Option<String>,
+
+    /// Queue the upload to run in the background.
+    #[arg(long)]
+    pub background: bool,
+}
+
+/// Arguments for `spout jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct JobsArgs {
+    #[command(subcommand)]
+    pub command: JobsCommand,
+}
+
+/// Subcommands under `spout jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum JobsCommand {
+    /// List recorded upload jobs.
+    List,
+
+    /// Inspect a specific job.
+    Inspect(JobIdArgs),
+
+    /// Wait for a job to finish.
+    Wait(JobIdArgs),
+
+    /// Cancel a running or queued job.
+    Cancel(JobIdArgs),
+
+    /// Retry a failed, interrupted, or partial job.
+    Retry(RetryArgs),
+}
+
+/// Positional job ID argument.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct JobIdArgs {
+    /// Job identifier.
+    #[arg(value_name = "JOB_ID")]
+    pub job_id: String,
+}
+
+/// Arguments for `spout jobs retry`.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Serialize, Deserialize)]
+pub struct RetryArgs {
+    /// Job identifier to retry.
+    #[arg(value_name = "JOB_ID")]
+    pub job_id: String,
+
+    /// Manual reconciliation flags for unconfirmed outcomes.
+    #[command(flatten)]
+    pub reconciliation: RetryReconciliationArgs,
+}
+
+/// Mutually exclusive manual reconciliation flags for `spout jobs retry`.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Default, Serialize, Deserialize)]
+#[group(required = false, multiple = false)]
+pub struct RetryReconciliationArgs {
+    /// Confirm that the platform did not create a video.
+    #[arg(long = "confirmed-no-video")]
+    pub confirmed_no_video: bool,
+
+    /// Provide the verified platform video ID created by the original job.
+    #[arg(long = "verified-video-id", value_name = "VIDEO_ID")]
+    pub verified_video_id: Option<String>,
+}
+
+/// Parsed manual reconciliation choice for a retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetryReconciliation {
+    ConfirmedNoVideo,
+    VerifiedVideoId(String),
+}
+
+impl RetryArgs {
+    /// Returns the selected manual reconciliation mode, if any.
+    pub fn reconciliation_mode(&self) -> Option<RetryReconciliation> {
+        if self.reconciliation.confirmed_no_video {
+            Some(RetryReconciliation::ConfirmedNoVideo)
+        } else {
+            self.reconciliation
+                .verified_video_id
+                .clone()
+                .map(RetryReconciliation::VerifiedVideoId)
+        }
+    }
+}
+
+/// Lossless serializable timestamp relative to the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTimestamp {
+    pub secs: u64,
+    pub nanos: u32,
+}
+
+/// Canonical absolute path and file metadata snapshot for change detection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFileSnapshot {
+    pub canonical_path: PathBuf,
+    pub size_bytes: u64,
+    pub modified: Option<FileTimestamp>,
+}
+
+/// Captured snapshots for an upload's source files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSourceSnapshots {
+    pub video: SourceFileSnapshot,
+    pub thumbnail: Option<SourceFileSnapshot>,
+}
+
+/// Errors returned when capturing or verifying source file snapshots.
+#[derive(Debug)]
+pub enum SourceFileError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    NotAFile {
+        path: PathBuf,
+    },
+    Changed {
+        path: PathBuf,
+    },
+}
+
+impl fmt::Display for SourceFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(
+                    f,
+                    "failed to access source file {}: {source}",
+                    path.display()
+                )
+            }
+            Self::NotAFile { path } => {
+                write!(f, "source path is not a regular file: {}", path.display())
+            }
+            Self::Changed { path } => {
+                write!(
+                    f,
+                    "source file changed since submission: {}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SourceFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::NotAFile { .. } | Self::Changed { .. } => None,
+        }
+    }
+}
+
+impl SourceFileSnapshot {
+    /// Resolves `path` to a canonical absolute path and records its metadata.
+    pub fn capture(path: &Path) -> Result<Self, SourceFileError> {
+        let canonical_path = fs::canonicalize(path).map_err(|source| SourceFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let metadata = read_file_metadata(&canonical_path)?;
+        Ok(Self {
+            canonical_path,
+            size_bytes: metadata.len(),
+            modified: extract_modified(&metadata),
+        })
+    }
+
+    /// Verifies that the file still exists and its size and mtime match the snapshot.
+    pub fn verify_unchanged(&self) -> Result<(), SourceFileError> {
+        let metadata = read_file_metadata(&self.canonical_path)?;
+        let size_matches = metadata.len() == self.size_bytes;
+        let modified_matches = extract_modified(&metadata) == self.modified;
+        if !size_matches || !modified_matches {
+            return Err(SourceFileError::Changed {
+                path: self.canonical_path.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl UploadSourceSnapshots {
+    /// Captures snapshots for the video and optional thumbnail paths.
+    pub fn capture(video: &Path, thumbnail: Option<&Path>) -> Result<Self, SourceFileError> {
+        let video = SourceFileSnapshot::capture(video)?;
+        let thumbnail = thumbnail.map(SourceFileSnapshot::capture).transpose()?;
+        Ok(Self { video, thumbnail })
+    }
+
+    /// Captures snapshots from parsed `UploadArgs`.
+    pub fn from_upload_args(args: &UploadArgs) -> Result<Self, SourceFileError> {
+        Self::capture(&args.video, args.thumbnail.as_deref())
+    }
+
+    /// Verifies that all captured source files are still available and unchanged.
+    pub fn verify_unchanged(&self) -> Result<(), SourceFileError> {
+        self.video.verify_unchanged()?;
+        if let Some(thumbnail) = &self.thumbnail {
+            thumbnail.verify_unchanged()?;
+        }
+        Ok(())
+    }
+}
+
+fn read_file_metadata(path: &Path) -> Result<Metadata, SourceFileError> {
+    let metadata = fs::metadata(path).map_err(|source| SourceFileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(SourceFileError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(metadata)
+}
+
+fn extract_modified(metadata: &Metadata) -> Option<FileTimestamp> {
+    let modified = metadata.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(FileTimestamp {
+        secs: duration.as_secs(),
+        nanos: duration.subsec_nanos(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "spout_cli_test_{label}_{}_{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn clap_debug_assert_passes() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_global_json_and_auth_commands() {
+        let login = Cli::try_parse_from(["spout", "auth", "login", "--json"]).unwrap();
+        assert!(login.json);
+        assert_eq!(
+            login.command,
+            Command::Auth(AuthArgs {
+                command: AuthCommand::Login,
+            })
+        );
+
+        let list = Cli::try_parse_from(["spout", "--json", "auth", "list"]).unwrap();
+        assert!(list.json);
+        assert_eq!(
+            list.command,
+            Command::Auth(AuthArgs {
+                command: AuthCommand::List,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_upload_defaults_and_all_flags() {
+        let minimal = Cli::try_parse_from(["spout", "upload", "video.mp4"]).unwrap();
+        assert!(!minimal.json);
+        assert_eq!(
+            minimal.command,
+            Command::Upload(UploadArgs {
+                video: PathBuf::from("video.mp4"),
+                platform: Platform::YouTube,
+                channel: None,
+                title: None,
+                description: None,
+                visibility: Visibility::Private,
+                thumbnail: None,
+                ad_slots: Vec::new(),
+                content_owner: None,
+                background: false,
+            })
+        );
+
+        let full = Cli::try_parse_from([
+            "spout",
+            "--json",
+            "upload",
+            "clip.mp4",
+            "--platform",
+            "youtube",
+            "--channel",
+            "UC123",
+            "--title",
+            "Demo",
+            "--description",
+            "Desc",
+            "--visibility",
+            "unlisted",
+            "--thumbnail",
+            "thumb.png",
+            "--ad-slot",
+            "15",
+            "--ad-slot",
+            "90",
+            "--content-owner",
+            "owner-1",
+            "--background",
+        ])
+        .unwrap();
+        assert!(full.json);
+        assert_eq!(
+            full.command,
+            Command::Upload(UploadArgs {
+                video: PathBuf::from("clip.mp4"),
+                platform: Platform::YouTube,
+                channel: Some("UC123".to_string()),
+                title: Some("Demo".to_string()),
+                description: Some("Desc".to_string()),
+                visibility: Visibility::Unlisted,
+                thumbnail: Some(PathBuf::from("thumb.png")),
+                ad_slots: vec![15, 90],
+                content_owner: Some("owner-1".to_string()),
+                background: true,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_jobs_and_mutually_exclusive_retry_flags() {
+        assert_eq!(
+            Cli::try_parse_from(["spout", "jobs", "list"])
+                .unwrap()
+                .command,
+            Command::Jobs(JobsArgs {
+                command: JobsCommand::List,
+            })
+        );
+
+        assert_eq!(
+            Cli::try_parse_from(["spout", "jobs", "inspect", "job-1"])
+                .unwrap()
+                .command,
+            Command::Jobs(JobsArgs {
+                command: JobsCommand::Inspect(JobIdArgs {
+                    job_id: "job-1".to_string(),
+                }),
+            })
+        );
+
+        assert_eq!(
+            Cli::try_parse_from(["spout", "jobs", "wait", "job-2"])
+                .unwrap()
+                .command,
+            Command::Jobs(JobsArgs {
+                command: JobsCommand::Wait(JobIdArgs {
+                    job_id: "job-2".to_string(),
+                }),
+            })
+        );
+
+        assert_eq!(
+            Cli::try_parse_from(["spout", "jobs", "cancel", "job-3"])
+                .unwrap()
+                .command,
+            Command::Jobs(JobsArgs {
+                command: JobsCommand::Cancel(JobIdArgs {
+                    job_id: "job-3".to_string(),
+                }),
+            })
+        );
+
+        let retry_no_video =
+            Cli::try_parse_from(["spout", "jobs", "retry", "job-4", "--confirmed-no-video"])
+                .unwrap();
+        match retry_no_video.command {
+            Command::Jobs(JobsArgs {
+                command: JobsCommand::Retry(args),
+            }) => {
+                assert_eq!(
+                    args.reconciliation_mode(),
+                    Some(RetryReconciliation::ConfirmedNoVideo)
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let retry_verified = Cli::try_parse_from([
+            "spout",
+            "jobs",
+            "retry",
+            "job-4",
+            "--verified-video-id",
+            "vid-99",
+        ])
+        .unwrap();
+        match retry_verified.command {
+            Command::Jobs(JobsArgs {
+                command: JobsCommand::Retry(args),
+            }) => {
+                assert_eq!(
+                    args.reconciliation_mode(),
+                    Some(RetryReconciliation::VerifiedVideoId("vid-99".to_string()))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let conflict = Cli::try_parse_from([
+            "spout",
+            "jobs",
+            "retry",
+            "job-4",
+            "--confirmed-no-video",
+            "--verified-video-id",
+            "vid-99",
+        ]);
+        assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn parses_hidden_workers_and_hides_them_from_help() {
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("_auth-worker"));
+        assert!(!help.contains("_queue-worker"));
+
+        assert_eq!(
+            Cli::try_parse_from(["spout", "_auth-worker"])
+                .unwrap()
+                .command,
+            Command::AuthWorker
+        );
+        assert_eq!(
+            Cli::try_parse_from(["spout", "_queue-worker"])
+                .unwrap()
+                .command,
+            Command::QueueWorker
+        );
+    }
+
+    #[test]
+    fn captures_serializes_and_verifies_source_file_snapshots() {
+        let dir = TempDir::new("snapshot");
+        let nested = dir.path.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+
+        let video_path = dir.path.join("video.mp4");
+        let thumb_path = dir.path.join("thumb.jpg");
+        fs::write(&video_path, b"video-bytes").unwrap();
+        fs::write(&thumb_path, b"thumb-bytes").unwrap();
+
+        let rel_video = nested.join("../video.mp4");
+        let snapshots = UploadSourceSnapshots::capture(&rel_video, Some(&thumb_path)).unwrap();
+
+        assert!(snapshots.video.canonical_path.is_absolute());
+        assert_eq!(
+            snapshots.video.canonical_path,
+            fs::canonicalize(&video_path).unwrap()
+        );
+        assert_eq!(snapshots.video.size_bytes, 11);
+
+        let serialized = serde_json::to_string(&snapshots).unwrap();
+        let deserialized: UploadSourceSnapshots = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, snapshots);
+        deserialized.verify_unchanged().unwrap();
+
+        fs::write(&video_path, b"video-bytes-modified").unwrap();
+        let err = deserialized.verify_unchanged().unwrap_err();
+        assert!(matches!(err, SourceFileError::Changed { .. }));
+    }
+
+    #[test]
+    fn rejects_directory_and_missing_source_paths() {
+        let dir = TempDir::new("errors");
+        let dir_err = SourceFileSnapshot::capture(&dir.path).unwrap_err();
+        assert!(matches!(dir_err, SourceFileError::NotAFile { .. }));
+
+        let missing_err = SourceFileSnapshot::capture(&dir.path.join("missing.mp4")).unwrap_err();
+        assert!(matches!(missing_err, SourceFileError::Io { .. }));
+    }
+}
