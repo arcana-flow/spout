@@ -593,8 +593,10 @@ fn foreground_upload_and_partner_content_owner_ad_slots() {
     );
 
     let parsed = parse_single_json(&out.stdout);
+    let fg_job_id = parsed["job_id"].as_str().unwrap().to_string();
     assert_eq!(parsed["job"]["mode"], "foreground");
     assert_eq!(parsed["job"]["status"], "succeeded");
+    assert_eq!(parsed["next_stage"], Value::Null);
     assert_eq!(parsed["video_id"], "vid_fg_1");
     assert_eq!(
         parsed["studio_url"],
@@ -609,6 +611,13 @@ fn foreground_upload_and_partner_content_owner_ad_slots() {
     assert_eq!(
         parsed["job"]["payload"]["snapshots"]["thumbnail"]["canonical_path"],
         fs::canonicalize(&thumb).unwrap().to_str().unwrap()
+    );
+
+    let inspect_text = env.run(&["jobs", "inspect", &fg_job_id]);
+    assert!(inspect_text.status.success());
+    assert!(
+        !String::from_utf8_lossy(&inspect_text.stdout).contains("Next stage:"),
+        "succeeded job must not show pending Next stage in text output"
     );
 }
 
@@ -1171,19 +1180,35 @@ fn blocked_wrong_channel_job_preserves_video_id_and_refuses_retry_and_publish() 
             .any(|r| r.method == "PUT" && r.target.starts_with("/api/videos"))
     );
 
-    // Plain and checked retries must all be refused.
-    for extra in [
-        vec![],
-        vec!["--confirmed-no-video"],
-        vec!["--verified-video-id", "vid_wrong_7"],
+    // Plain and checked retries must all be refused without queuing or hitting remote APIs.
+    server.clear_requests();
+    for (extra, expected_substr) in [
+        (vec![], "blocked"),
+        (
+            vec!["--confirmed-no-video"],
+            "already has known creation id",
+        ),
+        (vec!["--verified-video-id", "vid_wrong_7"], "blocked"),
     ] {
         let mut args = vec!["jobs", "retry", &job_id, "--json"];
         args.extend(extra);
         let retry = env.run(&args);
         assert!(!retry.status.success());
         let err = parse_single_json(&retry.stderr);
-        assert!(err["error"].as_str().unwrap().contains("blocked"));
+        let msg = err["error"].as_str().unwrap();
+        assert!(
+            msg.contains(expected_substr),
+            "unexpected retry error: {msg}"
+        );
     }
+    assert!(server.requests().is_empty());
+    assert_eq!(
+        parse_single_json(&env.run(&["jobs", "list", "--json"]).stdout)["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -1321,6 +1346,7 @@ fn subprocess_cancellation_preserves_existing_video_id_and_allows_resume() {
 
     let done = parse_single_json(&env.run(&["jobs", "wait", &retry_id, "--json"]).stdout);
     assert_eq!(done["job"]["status"], "succeeded");
+    assert_eq!(done["next_stage"], Value::Null);
     assert_eq!(done["video_id"], "vid_can_1");
     assert_eq!(done["job"]["progress"]["acknowledged_bytes"], 18);
     assert!(
@@ -1328,5 +1354,283 @@ fn subprocess_cancellation_preserves_existing_video_id_and_allows_resume() {
             .requests()
             .iter()
             .any(|r| r.target.starts_with("/upload/"))
+    );
+}
+
+#[test]
+fn visibility_retry_succeeds_after_removing_video_and_thumbnail_files() {
+    let fail_vis = Arc::new(AtomicBool::new(true));
+    let fail_vis_ref = Arc::clone(&fail_vis);
+
+    let server = MockServer::start(Arc::new(move |req, base| {
+        if let Some(reply) = standard_oauth_reply(
+            req,
+            r#"{"items":[{"id":"UC_VIS","snippet":{"title":"Vis Channel"}}]}"#,
+        ) {
+            return reply;
+        }
+        if req.method == "POST" && req.target.starts_with("/upload/videos") {
+            return MockReply::json(200, "OK", "")
+                .with_header("Location", format!("{base}/upload/sess_vis"));
+        }
+        if req.method == "PUT" && req.target == "/upload/sess_vis" {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"id":"vid_vis_1","snippet":{"channelId":"UC_VIS"}}"#,
+            );
+        }
+        if req.method == "POST" && req.target.starts_with("/upload/thumbnails/set") {
+            return MockReply::json(200, "OK", r#"{"items":[{}]}"#);
+        }
+        if req.method == "PATCH" && req.target == "/partner/videoAdvertisingOptions/vid_vis_1" {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"kind":"youtubePartner#videoAdvertisingOption"}"#,
+            );
+        }
+        if req.method == "GET"
+            && req
+                .target
+                .starts_with("/api/videos?part=snippet&id=vid_vis_1")
+        {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"items":[{"id":"vid_vis_1","snippet":{"channelId":"UC_VIS"}}]}"#,
+            );
+        }
+        if req.method == "GET" && req.target == "/api/videos?part=status&id=vid_vis_1" {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"items":[{"id":"vid_vis_1","status":{"privacyStatus":"private"}}]}"#,
+            );
+        }
+        if req.method == "PUT" && req.target == "/api/videos?part=status" {
+            if fail_vis_ref.load(Ordering::SeqCst) {
+                return MockReply::json(500, "Internal Server Error", r#"{"error":"vis boom"}"#);
+            }
+            return MockReply::json(200, "OK", r#"{"id":"vid_vis_1"}"#);
+        }
+        MockReply::json(404, "Not Found", "{}")
+    }));
+
+    let env = TestEnv::new(&server.base_url);
+    env.login_channel(Some("UC_VIS"), true);
+    let video = write_file(env.home.path(), "vis.mp4", b"visibility-video");
+    let thumb = write_file(env.home.path(), "vis.jpg", b"visibility-thumb");
+
+    let first = env.run(&[
+        "upload",
+        video.to_str().unwrap(),
+        "--thumbnail",
+        thumb.to_str().unwrap(),
+        "--visibility",
+        "public",
+        "--json",
+    ]);
+    assert!(!first.status.success());
+    let first_json = parse_single_json(&first.stdout);
+    let job_id = first_json["job_id"].as_str().unwrap().to_string();
+    assert_eq!(first_json["job"]["status"], "partial");
+    assert_eq!(first_json["next_stage"], "visibility");
+
+    // Delete BOTH source files before retrying Visibility stage.
+    fs::remove_file(&video).unwrap();
+    fs::remove_file(&thumb).unwrap();
+    fail_vis.store(false, Ordering::SeqCst);
+
+    let retry = env.run(&["jobs", "retry", &job_id, "--json"]);
+    assert!(retry.status.success());
+    let retry_id = parse_single_json(&retry.stdout)["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let done = parse_single_json(&env.run(&["jobs", "wait", &retry_id, "--json"]).stdout);
+    assert_eq!(done["job"]["status"], "succeeded");
+    assert_eq!(done["next_stage"], Value::Null);
+    assert_eq!(done["video_id"], "vid_vis_1");
+    assert_eq!(done["job"]["progress"]["acknowledged_bytes"], 16);
+}
+
+#[test]
+fn thumbnail_retry_symlink_substitution_preserves_partial_and_skips_network() {
+    let server = MockServer::start(Arc::new(|req, base| {
+        if let Some(reply) = standard_oauth_reply(
+            req,
+            r#"{"items":[{"id":"UC_TH","snippet":{"title":"Thumb Channel"}}]}"#,
+        ) {
+            return reply;
+        }
+        if req.method == "POST" && req.target.starts_with("/upload/videos") {
+            return MockReply::json(200, "OK", "")
+                .with_header("Location", format!("{base}/upload/sess_th"));
+        }
+        if req.method == "PUT" && req.target == "/upload/sess_th" {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"id":"vid_th_1","snippet":{"channelId":"UC_TH"}}"#,
+            );
+        }
+        if req.method == "POST" && req.target.starts_with("/upload/thumbnails/set") {
+            return MockReply::json(500, "Internal Server Error", r#"{"error":"thumb fail"}"#);
+        }
+        MockReply::json(500, "Unexpected", "{}")
+    }));
+
+    let env = TestEnv::new(&server.base_url);
+    env.login_channel(Some("UC_TH"), false);
+    let video = write_file(env.home.path(), "th.mp4", b"thumb-video");
+    let thumb = write_file(env.home.path(), "th.png", b"png-bytes");
+
+    let first = env.run(&[
+        "upload",
+        video.to_str().unwrap(),
+        "--thumbnail",
+        thumb.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!first.status.success());
+    let first_json = parse_single_json(&first.stdout);
+    let job_id = first_json["job_id"].as_str().unwrap().to_string();
+    assert_eq!(first_json["job"]["status"], "partial");
+    assert_eq!(first_json["next_stage"], "thumbnail");
+
+    // Replace thumbnail with a symlink (or remove on non-unix) and delete video.
+    fs::remove_file(&video).unwrap();
+    #[cfg(unix)]
+    {
+        let decoy = write_file(env.home.path(), "decoy.png", b"png-bytes");
+        fs::remove_file(&thumb).unwrap();
+        std::os::unix::fs::symlink(&decoy, &thumb).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::remove_file(&thumb).unwrap();
+    }
+
+    server.clear_requests();
+    let retry = env.run(&["jobs", "retry", &job_id, "--json"]);
+    assert!(retry.status.success());
+    let retry_id = parse_single_json(&retry.stdout)["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wait_res = parse_single_json(&env.run(&["jobs", "wait", &retry_id, "--json"]).stdout);
+    assert_eq!(wait_res["job"]["status"], "partial");
+    assert_eq!(wait_res["video_id"], "vid_th_1");
+    assert_eq!(wait_res["next_stage"], "thumbnail");
+    assert_eq!(wait_res["job"]["progress"]["acknowledged_bytes"], 11);
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn auth_worker_early_failures_emit_json_and_unrelated_env_does_not_break_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let base_cmd = |args: &[&str], extra: &[(&str, &str)]| -> Output {
+        let mut c = Command::new(SPOUT_BIN);
+        c.args(args);
+        c.env("SPOUT_HOME", home.path());
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        c.output().expect("run spout")
+    };
+
+    // Unrelated bad upload/queue env vars must not break auth list or jobs list.
+    let auth_list = base_cmd(
+        &["auth", "list", "--json"],
+        &[
+            ("SPOUT_YOUTUBE_CHUNK_SIZE", "not-a-number"),
+            ("SPOUT_QUEUE_WORKER_READY_TIMEOUT_MS", "0"),
+        ],
+    );
+    assert!(auth_list.status.success());
+    assert_eq!(
+        parse_single_json(&auth_list.stdout),
+        json!({"channels": []})
+    );
+
+    let jobs_list = base_cmd(
+        &["jobs", "list", "--json"],
+        &[("SPOUT_YOUTUBE_RETRY_BASE_DELAY_MS", "999999")],
+    );
+    assert!(jobs_list.status.success());
+    assert_eq!(parse_single_json(&jobs_list.stdout), json!({"jobs": []}));
+
+    // All early _auth-worker validation errors must write single JSON error document to stdout.
+    for args in [
+        vec!["_auth-worker", "--timeout-ms", "0"],
+        vec!["_auth-worker", "--timeout-ms", "999999999"],
+        vec!["_auth-worker", "--channel-id", "   "],
+    ] {
+        let out = base_cmd(&args, &[]);
+        assert!(!out.status.success());
+        let doc = parse_single_json(&out.stdout);
+        assert!(doc["error"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // Out-of-bounds auth login timeout is rejected before spawning/waiting.
+    let bad_login = base_cmd(
+        &["auth", "login", "--timeout-secs", "999999999", "--json"],
+        &[],
+    );
+    assert!(!bad_login.status.success());
+    assert!(
+        parse_single_json(&bad_login.stderr)["error"]
+            .as_str()
+            .unwrap()
+            .contains("between 1 and")
+    );
+
+    // Out-of-bounds upload chunk size / worker ready timeout are rejected before creating a job.
+    let server = MockServer::start(Arc::new(|req, _| {
+        if let Some(reply) = standard_oauth_reply(
+            req,
+            r#"{"items":[{"id":"UC_BND","snippet":{"title":"Bounds"}}]}"#,
+        ) {
+            return reply;
+        }
+        MockReply::json(500, "Unexpected", "{}")
+    }));
+    let env = TestEnv::new(&server.base_url);
+    env.login_channel(Some("UC_BND"), false);
+    let video = write_file(env.home.path(), "bounds.mp4", b"bounds");
+
+    let bad_chunk = env.run_with_env(
+        &["upload", video.to_str().unwrap(), "--json"],
+        &[("SPOUT_YOUTUBE_CHUNK_SIZE", "999999999999")],
+    );
+    assert!(!bad_chunk.status.success());
+    assert!(
+        parse_single_json(&bad_chunk.stderr)["error"]
+            .as_str()
+            .unwrap()
+            .contains("between 1 and")
+    );
+
+    let bad_ready_timeout = env.run_with_env(
+        &["upload", video.to_str().unwrap(), "--background", "--json"],
+        &[("SPOUT_QUEUE_WORKER_READY_TIMEOUT_MS", "0")],
+    );
+    assert!(!bad_ready_timeout.status.success());
+    assert!(
+        parse_single_json(&bad_ready_timeout.stderr)["error"]
+            .as_str()
+            .unwrap()
+            .contains("between 1 and")
+    );
+    assert_eq!(
+        parse_single_json(&env.run(&["jobs", "list", "--json"]).stdout)["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "bounds validation must fail before persisting any job"
     );
 }

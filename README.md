@@ -26,6 +26,8 @@ $SPOUT_HOME/
 
 Create a Google Cloud Desktop OAuth client for an **External** audience, add your test Google accounts during development, and save the client JSON to `$SPOUT_HOME/youtube-client.json` (or point `SPOUT_YOUTUBE_CLIENT_FILE` at the file). Both Google's `{"installed": {...}}` format and flat `{"client_id": ..., "client_secret": ...}` JSON are supported.
 
+OAuth login, token refresh, and channel discovery (`auth login`, `auth list`, and token refresh during uploads) use `auth_uri`, `token_uri`, and `youtube_api_base` from the client JSON file.
+
 ## Optional Partner Configuration
 
 Mid-roll ad slot configuration uses the YouTube Content ID API. Partner authorization and content owner context are optional:
@@ -75,8 +77,11 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 - `SPOUT_YOUTUBE_CLIENT_FILE`: Override OAuth client JSON path.
 - `SPOUT_YOUTUBE_PARTNER_SCOPE`: Default `--partner` (`1`/`true`/`yes`) for `auth login`.
 - `SPOUT_YOUTUBE_CONTENT_OWNER`: Default `--content-owner` for `upload`.
-- `SPOUT_YOUTUBE_UPLOAD_BASE_URL`, `SPOUT_YOUTUBE_API_BASE_URL`, `SPOUT_YOUTUBE_PARTNER_BASE_URL`: Override YouTube API base URLs (`https`, or `http` for loopback hosts only).
-- `SPOUT_YOUTUBE_CHUNK_SIZE`: Override resumable upload chunk size (rounded up to 256 KiB multiples).
+- `SPOUT_YOUTUBE_UPLOAD_BASE_URL`, `SPOUT_YOUTUBE_API_BASE_URL`, `SPOUT_YOUTUBE_PARTNER_BASE_URL`: Override YouTube upload/post-upload API base URLs (`https`, or `http` for loopback hosts only; no userinfo, query strings, or fragments). OAuth endpoints continue to come from `youtube-client.json`.
+- `SPOUT_YOUTUBE_CHUNK_SIZE`: Override resumable upload chunk size in bytes (`1`..`67108864`, rounded up to 256 KiB multiples).
+- `SPOUT_YOUTUBE_RETRY_BASE_DELAY_MS`: Override upload retry base delay in milliseconds (`0`..`30000`).
+- `SPOUT_QUEUE_WORKER_BIN`: Override the detached `_queue-worker` executable path.
+- `SPOUT_QUEUE_WORKER_READY_TIMEOUT_MS`: Override detached worker readiness timeout in milliseconds (`1`..`300000`).
 
 ## Known v1 Runtime Limits
 
@@ -84,4 +89,4 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 - **Reboots**: Background job history and checkpoints persist across reboots (unfinished running jobs are marked `interrupted`), while resuming an in-flight resumable HTTP upload session byte offset across process restarts or reboots is deferred (`Retry` re-uploads if no video ID was confirmed yet, or resumes from post-upload stages once a video ID exists).
 - **Queue concurrency**: Background jobs execute serially in submission order on a single host; foreground uploads can run concurrently alongside the background queue.
 - **Local key security**: Anyone with access to both `tokens.db` and `token.key` can decrypt stored OAuth tokens.
-- **Wrong-channel blocks**: If a created or resumed video belongs to a different channel than the job's bound channel ID, the job is marked `blocked`, preserves the video ID, and refuses further retries or visibility changes.
+- **Wrong-channel blocks**: If a created or resumed video belongs to a different channel than the job's bound channel ID, the job is recorded with queue status `failed`, preserves `video_id` (`creation.state = "known"`), marks `blocked: true` (and `Checkpoint::Blocked`) in CLI output/results, and refuses all further retries or post-upload mutations.

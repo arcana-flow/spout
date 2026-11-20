@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::{self, Metadata};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -266,6 +266,10 @@ pub enum SourceFileError {
     Changed {
         path: PathBuf,
     },
+    InvalidPath {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for SourceFileError {
@@ -288,6 +292,9 @@ impl fmt::Display for SourceFileError {
                     path.display()
                 )
             }
+            Self::InvalidPath { path, reason } => {
+                write!(f, "invalid source file path {}: {reason}", path.display())
+            }
         }
     }
 }
@@ -296,7 +303,7 @@ impl std::error::Error for SourceFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::NotAFile { .. } | Self::Changed { .. } => None,
+            Self::NotAFile { .. } | Self::Changed { .. } | Self::InvalidPath { .. } => None,
         }
     }
 }
@@ -316,11 +323,60 @@ impl SourceFileSnapshot {
         })
     }
 
-    /// Verifies that the file still exists and its size and mtime match the snapshot.
+    /// Validates that the recorded snapshot path is strictly canonical and safe.
+    pub fn verify_path_syntax(&self) -> Result<(), SourceFileError> {
+        if self.canonical_path.as_os_str().is_empty() || !self.canonical_path.is_absolute() {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path must be absolute".to_string(),
+            });
+        }
+        if self
+            .canonical_path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path must not contain '.' or '..' components".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verifies that the path remains canonical without symlinks and its size/mtime match.
     pub fn verify_unchanged(&self) -> Result<(), SourceFileError> {
-        let metadata = read_file_metadata(&self.canonical_path)?;
-        let size_matches = metadata.len() == self.size_bytes;
-        let modified_matches = extract_modified(&metadata) == self.modified;
+        self.verify_path_syntax()?;
+        let lmeta =
+            fs::symlink_metadata(&self.canonical_path).map_err(|source| SourceFileError::Io {
+                path: self.canonical_path.clone(),
+                source,
+            })?;
+        if lmeta.file_type().is_symlink() {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path was replaced by a symlink".to_string(),
+            });
+        }
+        if !lmeta.is_file() {
+            return Err(SourceFileError::NotAFile {
+                path: self.canonical_path.clone(),
+            });
+        }
+        let recanonical =
+            fs::canonicalize(&self.canonical_path).map_err(|source| SourceFileError::Io {
+                path: self.canonical_path.clone(),
+                source,
+            })?;
+        if recanonical != self.canonical_path {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path is no longer canonical (possible symlink substitution)"
+                    .to_string(),
+            });
+        }
+        let size_matches = lmeta.len() == self.size_bytes;
+        let modified_matches = extract_modified(&lmeta) == self.modified;
         if !size_matches || !modified_matches {
             return Err(SourceFileError::Changed {
                 path: self.canonical_path.clone(),
@@ -689,5 +745,64 @@ mod tests {
 
         let missing_err = SourceFileSnapshot::capture(&dir.path.join("missing.mp4")).unwrap_err();
         assert!(matches!(missing_err, SourceFileError::Io { .. }));
+    }
+
+    #[test]
+    fn rejects_unsafe_deserialized_paths_and_symlink_substitutions() {
+        let relative = SourceFileSnapshot {
+            canonical_path: PathBuf::from("relative/video.mp4"),
+            size_bytes: 5,
+            modified: None,
+        };
+        assert!(matches!(
+            relative.verify_unchanged().unwrap_err(),
+            SourceFileError::InvalidPath { .. }
+        ));
+
+        let traversal = SourceFileSnapshot {
+            canonical_path: std::env::temp_dir().join("foo/../video.mp4"),
+            size_bytes: 5,
+            modified: None,
+        };
+        assert!(matches!(
+            traversal.verify_unchanged().unwrap_err(),
+            SourceFileError::InvalidPath { .. }
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = TempDir::new("symlink");
+            let real_file = dir.path.join("real.mp4");
+            let decoy_file = dir.path.join("decoy.mp4");
+            fs::write(&real_file, b"hello").unwrap();
+            fs::write(&decoy_file, b"hello").unwrap();
+            let snap = SourceFileSnapshot::capture(&real_file).unwrap();
+
+            // Replace leaf with symlink to decoy.
+            fs::remove_file(&real_file).unwrap();
+            symlink(&decoy_file, &real_file).unwrap();
+            assert!(matches!(
+                snap.verify_unchanged().unwrap_err(),
+                SourceFileError::InvalidPath { .. }
+            ));
+
+            // Replace ancestor dir with symlink.
+            let sub_dir = dir.path.join("sub");
+            fs::create_dir_all(&sub_dir).unwrap();
+            let nested = sub_dir.join("clip.mp4");
+            fs::write(&nested, b"hello").unwrap();
+            let nested_snap = SourceFileSnapshot::capture(&nested).unwrap();
+
+            let alt_dir = dir.path.join("alt");
+            fs::create_dir_all(&alt_dir).unwrap();
+            fs::write(alt_dir.join("clip.mp4"), b"hello").unwrap();
+            fs::remove_dir_all(&sub_dir).unwrap();
+            symlink(&alt_dir, &sub_dir).unwrap();
+            assert!(matches!(
+                nested_snap.verify_unchanged().unwrap_err(),
+                SourceFileError::InvalidPath { .. }
+            ));
+        }
     }
 }

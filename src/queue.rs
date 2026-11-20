@@ -1003,7 +1003,7 @@ impl Queue {
     ///    creation ID recorded in the lineage is preserved across retries.
     /// 5. `attempt` increments monotonically across `root_job_id`.
     pub fn retry(&self, job_id: &str) -> Result<Job> {
-        self.retry_inner(job_id, None)
+        self.retry_inner(job_id, None, |_, _, _, cp| Ok(cp))
     }
 
     /// Enqueues a retry after checking remote creation state with the platform.
@@ -1012,7 +1012,21 @@ impl Queue {
     /// `CheckedCreation::NotCreated` or conflicting IDs once any job in the
     /// lineage has recorded a `Known` creation ID.
     pub fn retry_checked(&self, job_id: &str, checked: CheckedCreation) -> Result<Job> {
-        self.retry_inner(job_id, Some(checked))
+        self.retry_inner(job_id, Some(checked), |_, _, _, cp| Ok(cp))
+    }
+
+    /// Enqueues a retry while validating lineage and computing the initial checkpoint
+    /// atomically inside the SQLite `IMMEDIATE` write transaction.
+    pub fn retry_with<F>(
+        &self,
+        job_id: &str,
+        checked: Option<CheckedCreation>,
+        prepare: F,
+    ) -> Result<Job>
+    where
+        F: FnOnce(&Job, &[Job], &CreationState, Option<Value>) -> Result<Option<Value>>,
+    {
+        self.retry_inner(job_id, checked, prepare)
     }
 
     pub fn ensure_worker(&self, job_id: &str, command: &mut Command) -> Result<EnsureWorkerResult> {
@@ -1206,7 +1220,15 @@ impl Queue {
         }
     }
 
-    fn retry_inner(&self, job_id: &str, checked: Option<CheckedCreation>) -> Result<Job> {
+    fn retry_inner<F>(
+        &self,
+        job_id: &str,
+        checked: Option<CheckedCreation>,
+        prepare: F,
+    ) -> Result<Job>
+    where
+        F: FnOnce(&Job, &[Job], &CreationState, Option<Value>) -> Result<Option<Value>>,
+    {
         self.recover_crashed_jobs()?;
 
         let mut conn = self.open_conn()?;
@@ -1315,6 +1337,8 @@ impl Queue {
                 (candidate, source.checkpoint.clone(), source.progress)
             }
         };
+
+        let next_checkpoint = prepare(&source, &lineage, &next_creation, next_checkpoint)?;
 
         let max_attempt = lineage
             .iter()
