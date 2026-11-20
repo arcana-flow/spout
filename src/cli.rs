@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::{self, Metadata};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Top-level CLI definition for Spout.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
-#[command(name = "spout", about = "Upload videos to video platforms")]
+#[command(name = "spout", version, about = "Upload videos to video platforms")]
 pub struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -32,11 +32,27 @@ pub enum Command {
 
     /// Internal detached OAuth callback worker.
     #[command(name = "_auth-worker", hide = true)]
-    AuthWorker,
+    AuthWorker(AuthWorkerArgs),
 
     /// Internal detached background upload queue worker.
     #[command(name = "_queue-worker", hide = true)]
     QueueWorker,
+}
+
+/// Arguments for the internal `_auth-worker` command.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Default)]
+pub struct AuthWorkerArgs {
+    /// Request optional youtubepartner scope for Content ID ad slots.
+    #[arg(long)]
+    pub partner: bool,
+
+    /// Expected channel ID when account manages multiple channels.
+    #[arg(long = "channel-id", value_name = "CHANNEL_ID")]
+    pub channel_id: Option<String>,
+
+    /// OAuth callback wait timeout in milliseconds.
+    #[arg(long = "timeout-ms", value_name = "MILLIS")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Arguments for `spout auth`.
@@ -50,10 +66,26 @@ pub struct AuthArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuthCommand {
     /// Authorize a channel via browser OAuth.
-    Login,
+    Login(AuthLoginArgs),
 
     /// List authorized channels.
     List,
+}
+
+/// Arguments for `spout auth login`.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Default)]
+pub struct AuthLoginArgs {
+    /// Request optional youtubepartner scope for Content ID ad slots.
+    #[arg(long)]
+    pub partner: bool,
+
+    /// Expected channel ID when account manages multiple channels.
+    #[arg(long = "channel-id", value_name = "CHANNEL_ID")]
+    pub channel_id: Option<String>,
+
+    /// Callback wait timeout in seconds.
+    #[arg(long = "timeout-secs", value_name = "SECONDS")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Supported upload platforms.
@@ -234,6 +266,10 @@ pub enum SourceFileError {
     Changed {
         path: PathBuf,
     },
+    InvalidPath {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for SourceFileError {
@@ -256,6 +292,9 @@ impl fmt::Display for SourceFileError {
                     path.display()
                 )
             }
+            Self::InvalidPath { path, reason } => {
+                write!(f, "invalid source file path {}: {reason}", path.display())
+            }
         }
     }
 }
@@ -264,7 +303,7 @@ impl std::error::Error for SourceFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::NotAFile { .. } | Self::Changed { .. } => None,
+            Self::NotAFile { .. } | Self::Changed { .. } | Self::InvalidPath { .. } => None,
         }
     }
 }
@@ -284,11 +323,60 @@ impl SourceFileSnapshot {
         })
     }
 
-    /// Verifies that the file still exists and its size and mtime match the snapshot.
+    /// Validates that the recorded snapshot path is strictly canonical and safe.
+    pub fn verify_path_syntax(&self) -> Result<(), SourceFileError> {
+        if self.canonical_path.as_os_str().is_empty() || !self.canonical_path.is_absolute() {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path must be absolute".to_string(),
+            });
+        }
+        if self
+            .canonical_path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path must not contain '.' or '..' components".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verifies that the path remains canonical without symlinks and its size/mtime match.
     pub fn verify_unchanged(&self) -> Result<(), SourceFileError> {
-        let metadata = read_file_metadata(&self.canonical_path)?;
-        let size_matches = metadata.len() == self.size_bytes;
-        let modified_matches = extract_modified(&metadata) == self.modified;
+        self.verify_path_syntax()?;
+        let lmeta =
+            fs::symlink_metadata(&self.canonical_path).map_err(|source| SourceFileError::Io {
+                path: self.canonical_path.clone(),
+                source,
+            })?;
+        if lmeta.file_type().is_symlink() {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path was replaced by a symlink".to_string(),
+            });
+        }
+        if !lmeta.is_file() {
+            return Err(SourceFileError::NotAFile {
+                path: self.canonical_path.clone(),
+            });
+        }
+        let recanonical =
+            fs::canonicalize(&self.canonical_path).map_err(|source| SourceFileError::Io {
+                path: self.canonical_path.clone(),
+                source,
+            })?;
+        if recanonical != self.canonical_path {
+            return Err(SourceFileError::InvalidPath {
+                path: self.canonical_path.clone(),
+                reason: "source path is no longer canonical (possible symlink substitution)"
+                    .to_string(),
+            });
+        }
+        let size_matches = lmeta.len() == self.size_bytes;
+        let modified_matches = extract_modified(&lmeta) == self.modified;
         if !size_matches || !modified_matches {
             return Err(SourceFileError::Changed {
                 path: self.canonical_path.clone(),
@@ -386,7 +474,29 @@ mod tests {
         assert_eq!(
             login.command,
             Command::Auth(AuthArgs {
-                command: AuthCommand::Login,
+                command: AuthCommand::Login(AuthLoginArgs::default()),
+            })
+        );
+
+        let login_opts = Cli::try_parse_from([
+            "spout",
+            "auth",
+            "login",
+            "--partner",
+            "--channel-id",
+            "UC_99",
+            "--timeout-secs",
+            "45",
+        ])
+        .unwrap();
+        assert_eq!(
+            login_opts.command,
+            Command::Auth(AuthArgs {
+                command: AuthCommand::Login(AuthLoginArgs {
+                    partner: true,
+                    channel_id: Some("UC_99".to_string()),
+                    timeout_secs: Some(45),
+                }),
             })
         );
 
@@ -558,6 +668,8 @@ mod tests {
 
     #[test]
     fn parses_hidden_workers_and_hides_them_from_help() {
+        let cmd = Cli::command();
+        assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("_auth-worker"));
         assert!(!help.contains("_queue-worker"));
@@ -566,7 +678,25 @@ mod tests {
             Cli::try_parse_from(["spout", "_auth-worker"])
                 .unwrap()
                 .command,
-            Command::AuthWorker
+            Command::AuthWorker(AuthWorkerArgs::default())
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "spout",
+                "_auth-worker",
+                "--partner",
+                "--channel-id",
+                "UC_W",
+                "--timeout-ms",
+                "5000",
+            ])
+            .unwrap()
+            .command,
+            Command::AuthWorker(AuthWorkerArgs {
+                partner: true,
+                channel_id: Some("UC_W".to_string()),
+                timeout_ms: Some(5000),
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["spout", "_queue-worker"])
@@ -615,5 +745,64 @@ mod tests {
 
         let missing_err = SourceFileSnapshot::capture(&dir.path.join("missing.mp4")).unwrap_err();
         assert!(matches!(missing_err, SourceFileError::Io { .. }));
+    }
+
+    #[test]
+    fn rejects_unsafe_deserialized_paths_and_symlink_substitutions() {
+        let relative = SourceFileSnapshot {
+            canonical_path: PathBuf::from("relative/video.mp4"),
+            size_bytes: 5,
+            modified: None,
+        };
+        assert!(matches!(
+            relative.verify_unchanged().unwrap_err(),
+            SourceFileError::InvalidPath { .. }
+        ));
+
+        let traversal = SourceFileSnapshot {
+            canonical_path: std::env::temp_dir().join("foo/../video.mp4"),
+            size_bytes: 5,
+            modified: None,
+        };
+        assert!(matches!(
+            traversal.verify_unchanged().unwrap_err(),
+            SourceFileError::InvalidPath { .. }
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = TempDir::new("symlink");
+            let real_file = dir.path.join("real.mp4");
+            let decoy_file = dir.path.join("decoy.mp4");
+            fs::write(&real_file, b"hello").unwrap();
+            fs::write(&decoy_file, b"hello").unwrap();
+            let snap = SourceFileSnapshot::capture(&real_file).unwrap();
+
+            // Replace leaf with symlink to decoy.
+            fs::remove_file(&real_file).unwrap();
+            symlink(&decoy_file, &real_file).unwrap();
+            assert!(matches!(
+                snap.verify_unchanged().unwrap_err(),
+                SourceFileError::InvalidPath { .. }
+            ));
+
+            // Replace ancestor dir with symlink.
+            let sub_dir = dir.path.join("sub");
+            fs::create_dir_all(&sub_dir).unwrap();
+            let nested = sub_dir.join("clip.mp4");
+            fs::write(&nested, b"hello").unwrap();
+            let nested_snap = SourceFileSnapshot::capture(&nested).unwrap();
+
+            let alt_dir = dir.path.join("alt");
+            fs::create_dir_all(&alt_dir).unwrap();
+            fs::write(alt_dir.join("clip.mp4"), b"hello").unwrap();
+            fs::remove_dir_all(&sub_dir).unwrap();
+            symlink(&alt_dir, &sub_dir).unwrap();
+            assert!(matches!(
+                nested_snap.verify_unchanged().unwrap_err(),
+                SourceFileError::InvalidPath { .. }
+            ));
+        }
     }
 }
