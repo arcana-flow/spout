@@ -208,7 +208,12 @@ impl TestEnv {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(SPOUT_BIN);
         c.args(args);
-        c.env("SPOUT_HOME", self.home.path());
+        // Let Spout create its state directory with the current user's ownership.
+        c.env("SPOUT_HOME", self.home.path().join("state"));
+        c.env(
+            "SPOUT_YOUTUBE_CLIENT_FILE",
+            self.home.path().join("youtube-client.json"),
+        );
         c.env(
             "SPOUT_YOUTUBE_UPLOAD_BASE_URL",
             format!("{}/upload", self.base_url),
