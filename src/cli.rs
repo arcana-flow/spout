@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Top-level CLI definition for Spout.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
-#[command(name = "spout", about = "Upload videos to video platforms")]
+#[command(name = "spout", version, about = "Upload videos to video platforms")]
 pub struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -32,11 +32,27 @@ pub enum Command {
 
     /// Internal detached OAuth callback worker.
     #[command(name = "_auth-worker", hide = true)]
-    AuthWorker,
+    AuthWorker(AuthWorkerArgs),
 
     /// Internal detached background upload queue worker.
     #[command(name = "_queue-worker", hide = true)]
     QueueWorker,
+}
+
+/// Arguments for the internal `_auth-worker` command.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Default)]
+pub struct AuthWorkerArgs {
+    /// Request optional youtubepartner scope for Content ID ad slots.
+    #[arg(long)]
+    pub partner: bool,
+
+    /// Expected channel ID when account manages multiple channels.
+    #[arg(long = "channel-id", value_name = "CHANNEL_ID")]
+    pub channel_id: Option<String>,
+
+    /// OAuth callback wait timeout in milliseconds.
+    #[arg(long = "timeout-ms", value_name = "MILLIS")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Arguments for `spout auth`.
@@ -50,10 +66,26 @@ pub struct AuthArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuthCommand {
     /// Authorize a channel via browser OAuth.
-    Login,
+    Login(AuthLoginArgs),
 
     /// List authorized channels.
     List,
+}
+
+/// Arguments for `spout auth login`.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Default)]
+pub struct AuthLoginArgs {
+    /// Request optional youtubepartner scope for Content ID ad slots.
+    #[arg(long)]
+    pub partner: bool,
+
+    /// Expected channel ID when account manages multiple channels.
+    #[arg(long = "channel-id", value_name = "CHANNEL_ID")]
+    pub channel_id: Option<String>,
+
+    /// Callback wait timeout in seconds.
+    #[arg(long = "timeout-secs", value_name = "SECONDS")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Supported upload platforms.
@@ -386,7 +418,29 @@ mod tests {
         assert_eq!(
             login.command,
             Command::Auth(AuthArgs {
-                command: AuthCommand::Login,
+                command: AuthCommand::Login(AuthLoginArgs::default()),
+            })
+        );
+
+        let login_opts = Cli::try_parse_from([
+            "spout",
+            "auth",
+            "login",
+            "--partner",
+            "--channel-id",
+            "UC_99",
+            "--timeout-secs",
+            "45",
+        ])
+        .unwrap();
+        assert_eq!(
+            login_opts.command,
+            Command::Auth(AuthArgs {
+                command: AuthCommand::Login(AuthLoginArgs {
+                    partner: true,
+                    channel_id: Some("UC_99".to_string()),
+                    timeout_secs: Some(45),
+                }),
             })
         );
 
@@ -558,6 +612,8 @@ mod tests {
 
     #[test]
     fn parses_hidden_workers_and_hides_them_from_help() {
+        let cmd = Cli::command();
+        assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("_auth-worker"));
         assert!(!help.contains("_queue-worker"));
@@ -566,7 +622,25 @@ mod tests {
             Cli::try_parse_from(["spout", "_auth-worker"])
                 .unwrap()
                 .command,
-            Command::AuthWorker
+            Command::AuthWorker(AuthWorkerArgs::default())
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "spout",
+                "_auth-worker",
+                "--partner",
+                "--channel-id",
+                "UC_W",
+                "--timeout-ms",
+                "5000",
+            ])
+            .unwrap()
+            .command,
+            Command::AuthWorker(AuthWorkerArgs {
+                partner: true,
+                channel_id: Some("UC_W".to_string()),
+                timeout_ms: Some(5000),
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["spout", "_queue-worker"])
