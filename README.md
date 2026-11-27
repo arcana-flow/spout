@@ -111,7 +111,7 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 - `SPOUT_CDP_URL`: Default local loopback CDP endpoint URL for the Studio route.
 - `SPOUT_CDP_DISCOVERY_URLS`: Comma-separated local loopback CDP endpoints to probe during discovery.
 - `SPOUT_STUDIO_PYTHON`: Override the Python executable used to launch `bridge/studio_bridge.py` (default `python3` on Unix, `python` on Windows).
-- `SPOUT_STUDIO_BRIDGE_SCRIPT` / `SPOUT_STUDIO_BRIDGE_BIN`: Override the Studio bridge script or executable path.
+- `SPOUT_STUDIO_BRIDGE_SCRIPT` / `SPOUT_STUDIO_BRIDGE_BIN`: Override the Studio bridge script or executable path. When relocating the bundled script, copy the entire `bridge/` directory so its runtime and DOM scripts are available.
 - `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio decision model role.
 - `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio recovery model role.
 - `SPOUT_YOUTUBE_CLIENT_FILE`: Override OAuth client JSON path.
@@ -126,8 +126,15 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 ## Known v1 Runtime Limits
 
 - **Platform scope**: Only YouTube is supported in v1; YouTube Shorts-specific compatibility and verification are out of scope.
-- **Live YouTube Studio DOM selectors**: `bridge/studio_bridge.py` implements full observation, action, schedule, monetization/mid-roll, evidence, and live status DOM logic verified against offline JS-DOM fixtures and the `browser-use==0.13.14` CDP session contract, and fails closed on missing selectors. However, the YouTube Studio polymer/`ytcp-*` CSS selectors still require live verification against current YouTube Studio markup on a user-designated test channel before relying on them in production.
+- **Live YouTube Studio DOM selectors**: `bridge/dom/` contains the selectors and actions exercised against offline DOM fixtures. Studio changes can require updates to these scripts, particularly for capabilities that still need live verification on a test channel.
 - **Reboots.** Job history and checkpoints persist across reboots. Unfinished running jobs are marked `interrupted`, and in-flight HTTP upload sessions do not resume across process restarts. Retrying a job uploads the file again if Spout confirmed that no video was created, or resumes pending post-upload settings if the video ID is known. If creation is unconfirmed, check YouTube Studio first, then retry with `--confirmed-no-video` or `--verified-video-id <VIDEO_ID>` based on what you find.
 - **Queue concurrency**: Background jobs execute serially in submission order on a single host; foreground uploads can run concurrently alongside the background queue.
 - **Local key security**: Anyone with access to both `tokens.db` and `token.key` can decrypt stored OAuth tokens.
 - **Wrong-channel blocks**: If a created or resumed video belongs to a different channel than the job's bound channel ID, the job is recorded with queue status `failed`, preserves `video_id` (`creation.state = "known"`), marks `blocked: true` (and `Checkpoint::Blocked`) in CLI output/results, and refuses all further retries or post-upload mutations.
+
+## Project Layout
+
+- `src/runtime/jobs.rs` implements the `jobs` commands. `src/runtime/execution/studio.rs` adapts Studio upload attempts and checkpoints to the queue.
+- `src/studio/orchestrator.rs` sequences the Studio wizard. `src/studio/orchestrator/` contains step execution, final submission, and recovery.
+- `bridge/studio_bridge.py` is the JSON subprocess entry point. `bridge/studio_runtime.py` manages the Browser Use session and invokes the DOM scripts in `bridge/dom/`.
+- `tests/fixtures/studio/` contains the simulated Studio pages and Browser Use shim used by production-bridge tests.
