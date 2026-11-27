@@ -420,6 +420,7 @@ fn production_e2e_monetized_scheduled_upload_with_decision_model_and_midrolls() 
     assert_eq!(view["job"]["status"], "succeeded");
     assert_eq!(view["video_id"], "vid_mon_sched_1");
     assert_eq!(view["scheduled_publish_at"], "2026-12-01T07:30:00Z");
+    assert_eq!(view["receipt"]["visibility"], "public");
     assert_eq!(view["receipt"]["monetization_applied"], true);
     assert_eq!(view["receipt"]["ad_suitability_certified"], true);
     assert_eq!(

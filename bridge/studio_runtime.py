@@ -980,7 +980,7 @@ class StudioBridgeRuntime:
                         last = await self._eval_json(page, script, *args)
                     except ConnectionError:
                         raise
-                    except RuntimeError:
+                    except Exception:
                         # Evaluation may briefly fail while Chrome replaces the page context.
                         pass
                     active = last.get("active_channel_id")

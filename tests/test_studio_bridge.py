@@ -941,6 +941,8 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             async def evaluate(self, js: str, *args: Any) -> str:
                 if self.remaining_blank_polls:
                     self.remaining_blank_polls -= 1
+                    if self.remaining_blank_polls == 1:
+                        raise json.JSONDecodeError("navigation replaced the page context", "", 0)
                     return json.dumps({"url": "about:blank", "active_channel_id": None, "rows": []})
                 return await super().evaluate(js, *args)
 

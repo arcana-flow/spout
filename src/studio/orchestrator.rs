@@ -925,11 +925,7 @@ pub fn run_studio_upload(
         let _ = match run_step(
             "configure_visibility",
             StudioAction::ConfigureVisibility {
-                visibility: if intent.publish_at.is_some() {
-                    Visibility::Public
-                } else {
-                    intent.visibility
-                },
+                visibility: intent.visibility,
             },
             &tab_id,
             intent,
@@ -968,7 +964,11 @@ fn build_receipt(
         cdp_url: intent.cdp_url.clone(),
         tab_id: checkpoint.tab_id.clone(),
         upload_percent: checkpoint.upload_percent,
-        visibility: intent.visibility,
+        visibility: if intent.publish_at.is_some() {
+            Visibility::Public
+        } else {
+            intent.visibility
+        },
         scheduled_publish_at: checkpoint.verified_schedule_utc.clone(),
         monetization_applied: checkpoint.monetization_applied,
         ad_suitability_certified: checkpoint.ad_suitability_certified,
