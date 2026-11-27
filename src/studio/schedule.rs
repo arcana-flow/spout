@@ -19,7 +19,7 @@ pub fn parse_publish_at(raw: &str) -> Result<ScheduledInstant, String> {
     }
 
     let bytes = trimmed.as_bytes();
-    if bytes.len() < 19 {
+    if bytes.len() < 19 || !trimmed.is_ascii() {
         return Err(format!(
             "invalid --publish-at '{trimmed}': expected RFC 3339 with time zone or UTC offset (e.g. 2026-12-01T15:00:00+08:00 or 2026-12-01T07:00:00Z)"
         ));
@@ -55,6 +55,7 @@ pub fn parse_publish_at(raw: &str) -> Result<ScheduledInstant, String> {
     }
 
     let mut rest = &trimmed[19..];
+    let mut fractional_seconds = false;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
@@ -62,7 +63,12 @@ pub fn parse_publish_at(raw: &str) -> Result<ScheduledInstant, String> {
                 "invalid fractional seconds in --publish-at '{trimmed}'"
             ));
         }
+        fractional_seconds = after_dot.as_bytes()[..frac_len].iter().any(|b| *b != b'0');
         rest = &after_dot[frac_len..];
+    }
+
+    if second != 0 || fractional_seconds {
+        return Err("--publish-at supports minute precision only".to_string());
     }
 
     if rest.is_empty() {
@@ -236,5 +242,8 @@ mod tests {
         assert!(parse_publish_at("2024-02-29T10:00:00Z").is_ok());
         assert!(parse_publish_at("2026-12-01T25:00:00Z").is_err());
         assert!(parse_publish_at("2026-12-01T10:00:00+25:00").is_err());
+        assert!(parse_publish_at("2026-12-01T15:30:45+08:00").is_err());
+        assert!(parse_publish_at("2026-12-01T15:30:00.01Z").is_err());
+        assert!(parse_publish_at("2026-12-01T15:30:00.000Z").is_ok());
     }
 }

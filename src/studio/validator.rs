@@ -105,7 +105,7 @@ pub fn is_allowed_studio_url(raw: &str, expected_channel_id: &str) -> bool {
     if parsed.host_str() != Some("studio.youtube.com") {
         return false;
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.port().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
     let segments: Vec<&str> = parsed
@@ -381,7 +381,20 @@ pub fn validate_action(
             Ok(())
         }
         StudioAction::NavigateStudio { url } => {
-            if !is_allowed_studio_url(url, &intent.channel_id) {
+            let bound = state
+                .draft_video_id
+                .as_deref()
+                .or_else(|| creation.known_id());
+            let target_path = format!("/channel/{}", intent.channel_id);
+            let allowed_path = Url::parse(url.trim()).is_ok_and(|parsed| {
+                let path = parsed.path();
+                path == target_path
+                    || path
+                        .strip_prefix(&target_path)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                    || bound.is_some_and(|id| path == format!("/video/{id}/edit"))
+            });
+            if !is_allowed_studio_url(url, &intent.channel_id) || !allowed_path {
                 return Err(format!(
                     "refused navigate_studio: URL '{}' is outside allowed YouTube Studio scope",
                     sanitize_untrusted_text(url, 160)
@@ -480,6 +493,33 @@ mod tests {
             )
             .is_err()
         );
+
+        let mut bound_state = state.clone();
+        bound_state.draft_video_id = Some("vid_bound".to_string());
+        for (url, allowed) in [
+            ("https://studio.youtube.com/channel/UC_TARGET/videos", true),
+            ("https://studio.youtube.com/video/vid_bound/edit", true),
+            ("https://studio.youtube.com/video/vid_other/edit", false),
+            (
+                "https://studio.youtube.com:444/channel/UC_TARGET/videos",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                validate_action(
+                    &StudioAction::NavigateStudio {
+                        url: url.to_string()
+                    },
+                    &intent,
+                    &bound_state,
+                    &CreationState::Unconfirmed,
+                    &[],
+                )
+                .is_ok(),
+                allowed,
+                "{url}",
+            );
+        }
 
         // Selecting unlisted branch is rejected.
         assert!(

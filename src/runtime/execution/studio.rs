@@ -265,10 +265,8 @@ fn verify_studio_sources(
     checkpoint: &StudioCheckpoint,
     creation: &CreationState,
 ) -> Result<(), SourceFileError> {
-    if !creation.is_none() || checkpoint.phase == StudioPhase::SubmissionUnconfirmed {
-        return Ok(());
-    }
-    if checkpoint.draft_video_id.is_none()
+    if creation.is_none()
+        && checkpoint.draft_video_id.is_none()
         && matches!(
             checkpoint.phase,
             StudioPhase::Init | StudioPhase::Attached | StudioPhase::Transferring

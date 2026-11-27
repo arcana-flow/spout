@@ -3,6 +3,9 @@ import json
 import os
 import subprocess
 
+# A dependency banner must never enter the bridge's NDJSON stdout.
+print("Browser Use test dependency loaded")
+
 STATE_PATH = os.environ["SPOUT_E2E_STATE_FILE"]
 ENGINE_PATH = os.environ["SPOUT_E2E_NODE_ENGINE"]
 LOG_PATH = os.environ["SPOUT_E2E_LIFECYCLE_LOG"]
@@ -99,6 +102,14 @@ class _NodePage:
             st["fail_next_ad_suitability"] = False
             _save_state(st)
             raise ConnectionError("simulated browser disconnect during Ad Suitability step")
+        if (
+            st.get("fail_advancing_from") == st.get("wizard_step")
+            and st.get("fail_advancing_from")
+            and "next.click()" in js
+        ):
+            st["fail_advancing_from"] = None
+            _save_state(st)
+            raise ConnectionError("simulated browser disconnect before advancing")
         proc = subprocess.run(
             ["node", ENGINE_PATH],
             input=json.dumps({

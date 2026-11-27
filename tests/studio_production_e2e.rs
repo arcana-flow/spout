@@ -643,64 +643,66 @@ fn production_e2e_interruption_at_final_submit_rejects_title_only_and_resolves_t
 }
 
 #[test]
-fn production_e2e_resume_from_ad_suitability_does_not_rerun_monetization() {
+fn production_e2e_resume_after_ad_settings_does_not_apply_them_twice() {
     let cdp = LocalHttpServer::cdp_server("Chrome/158.0.0.0");
-    let mut init = base_state("UC_PROD_AD_RES", "vid_ad_resume_1");
-    init["monetized"] = json!(true);
-    init["monetization_branches"] = json!(false);
-    init["receipt_mode"] = json!("dialog");
-    init["fail_next_ad_suitability"] = json!(true);
+    for interrupted_step in ["monetization", "ad_suitability"] {
+        let mut init = base_state("UC_PROD_AD_RES", "vid_ad_resume_1");
+        init["monetized"] = json!(true);
+        init["monetization_branches"] = json!(false);
+        init["receipt_mode"] = json!("dialog");
+        init["fail_advancing_from"] = json!(interrupted_step);
 
-    let harness = ProductionE2eHarness::new(init);
-    let video = harness.write_asset("ad_resume.mp4", b"ad-resume-bytes");
+        let harness = ProductionE2eHarness::new(init);
+        let video = harness.write_asset("ad_resume.mp4", b"ad-resume-bytes");
 
-    // Attempt 1: completes Details + Monetization (mon_configure_calls == 1), then disconnects at Ad Suitability.
-    let first = harness.run(
-        &[
-            "upload",
-            video.to_str().unwrap(),
-            "--channel",
-            "UC_PROD_AD_RES",
-            "--title",
-            "Resume Ad Suitability",
-            "--cdp-url",
-            &cdp.base_url,
-            "--json",
-        ],
-        &[],
-    );
-    assert!(!first.status.success());
-    let first_view = parse_json(&first.stdout);
-    let job_id = first_view["job_id"].as_str().unwrap().to_string();
-    assert_eq!(first_view["job"]["status"], "paused");
-    assert_eq!(harness.read_state()["mon_configure_calls"], 1);
+        // Disconnect after applying settings, before advancing the wizard.
+        let first = harness.run(
+            &[
+                "upload",
+                video.to_str().unwrap(),
+                "--channel",
+                "UC_PROD_AD_RES",
+                "--title",
+                "Resume Ad Suitability",
+                "--cdp-url",
+                &cdp.base_url,
+                "--json",
+            ],
+            &[],
+        );
+        assert!(!first.status.success());
+        let first_view = parse_json(&first.stdout);
+        let job_id = first_view["job_id"].as_str().unwrap().to_string();
+        assert_eq!(first_view["job"]["status"], "paused");
+        assert_eq!(harness.read_state()["mon_configure_calls"], 1);
 
-    // Retry MUST resume directly at Ad Suitability without re-running Monetization or file selection!
-    let retry_out = harness.run(&["jobs", "retry", &job_id, "--json"], &[]);
-    assert!(
-        retry_out.status.success(),
-        "resume from ad_suitability failed: stderr={}",
-        String::from_utf8_lossy(&retry_out.stderr)
-    );
-    let retry_id = parse_json(&retry_out.stdout)["job_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let done = parse_json(
-        &harness
-            .run(&["jobs", "wait", &retry_id, "--json"], &[])
-            .stdout,
-    );
-    assert_eq!(done["job"]["status"], "succeeded");
-    assert_eq!(done["video_id"], "vid_ad_resume_1");
+        // Retry advances from the current step using the persisted settings.
+        let retry_out = harness.run(&["jobs", "retry", &job_id, "--json"], &[]);
+        assert!(
+            retry_out.status.success(),
+            "resume from ad_suitability failed: stderr={}",
+            String::from_utf8_lossy(&retry_out.stderr)
+        );
+        let retry_id = parse_json(&retry_out.stdout)["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let done = parse_json(
+            &harness
+                .run(&["jobs", "wait", &retry_id, "--json"], &[])
+                .stdout,
+        );
+        assert_eq!(done["job"]["status"], "succeeded");
+        assert_eq!(done["video_id"], "vid_ad_resume_1");
 
-    let st = harness.read_state();
-    assert_eq!(
-        st["mon_configure_calls"], 1,
-        "monetization MUST NOT be re-executed when resuming from AdSuitability"
-    );
-    assert_eq!(st["video_files"].as_array().unwrap().len(), 1);
-    assert_eq!(st["ad_submitted"], true);
+        let st = harness.read_state();
+        assert_eq!(
+            st["mon_configure_calls"], 1,
+            "monetization MUST NOT be re-executed when resuming from AdSuitability"
+        );
+        assert_eq!(st["video_files"].as_array().unwrap().len(), 1);
+        assert_eq!(st["ad_submit_calls"], 1);
+    }
 }
 
 #[test]

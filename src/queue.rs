@@ -2068,22 +2068,22 @@ SELECT
 FROM jobs";
 
 fn migrate_jobs_schema_if_needed(conn: &mut Connection) -> Result<()> {
-    let table_sql: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(sql) = table_sql else {
-        return Ok(());
-    };
-    if sql.contains("'paused'") && sql.contains("'pending_confirmation'") {
-        return Ok(());
-    }
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     let migration_res = (|| -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let table_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(sql) = table_sql else {
+            return Ok(());
+        };
+        if sql.contains("'paused'") && sql.contains("'pending_confirmation'") {
+            return Ok(());
+        }
         tx.execute_batch(
             "CREATE TABLE jobs_new (
                 seq                INTEGER PRIMARY KEY AUTOINCREMENT,

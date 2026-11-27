@@ -8,9 +8,9 @@
                 };
                 const onRadio = firstUsable('tp-yt-paper-radio-button[name="MONETIZATION_ON"], #radio-on, [test-id="monetization-on"]');
                 if (onRadio) {
-                    onRadio.click();
+                    if (!isCheckedRadio(onRadio)) onRadio.click();
                     const doneBtn = firstUsable('#save-button, ytcp-button[label="Done"], ytcp-button[label="完成"], [test-id="monetization-done"]');
-                    if (!doneBtn) return JSON.stringify({ok: false, wait: false, error: 'missing monetization Done button'});
+                    if (!doneBtn) return JSON.stringify({ok: false, wait: true, error: 'missing monetization Done button'});
                     doneBtn.click();
                     return JSON.stringify({ok: true, status: 'done'});
                 }

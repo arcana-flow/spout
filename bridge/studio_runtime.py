@@ -64,7 +64,10 @@ def validate_local_cdp_url(raw: str) -> str:
 
 def validate_studio_url(raw: str, expected_channel_id: str) -> bool:
     parsed = urlparse((raw or "").strip())
-    if parsed.scheme != "https" or parsed.hostname != "studio.youtube.com":
+    if (
+        parsed.scheme != "https" or parsed.hostname != "studio.youtube.com"
+        or parsed.port not in (None, 443) or parsed.username is not None
+    ):
         return False
     parts = [p for p in parsed.path.split("/") if p]
     if "channel" in parts:
@@ -967,6 +970,33 @@ class StudioBridgeRuntime:
 
         return await self.inspect_state(tab_id)
 
+    async def _wait_for_observation(self, page, script, channel_id, is_ready, *args):
+        """Allow SPA navigation and data hydration within the read-only request budget."""
+        last = {}
+        try:
+            async with asyncio.timeout(8):
+                for attempt in range(min(32, self._details_max_polls)):
+                    try:
+                        last = await self._eval_json(page, script, *args)
+                    except ConnectionError:
+                        raise
+                    except RuntimeError:
+                        # Evaluation may briefly fail while Chrome replaces the page context.
+                        pass
+                    active = last.get("active_channel_id")
+                    if (
+                        last.get("sign_in_required")
+                        or last.get("verification_required")
+                        or (active and channel_id and active != channel_id)
+                        or (active and is_ready(last))
+                    ):
+                        return last
+                    if attempt + 1 < min(32, self._details_max_polls):
+                        await asyncio.sleep(self._details_poll_interval)
+        except TimeoutError:
+            pass
+        return last
+
     async def check_evidence(self, req: dict[str, Any]) -> dict[str, Any]:
         cdp_url = str(req.get("cdp_url") or "")
         channel_id = str(req.get("channel_id") or "")
@@ -1029,7 +1059,7 @@ class StudioBridgeRuntime:
                 not candidate_data.get("sign_in_required")
                 and not candidate_data.get("verification_required")
                 and candidate_data.get("active_channel_id") == channel_id
-                and (candidate_data.get("rows") or [])
+                and (candidate_data.get("list_ready") or candidate_data.get("rows"))
             ):
                 list_data = candidate_data
 
@@ -1037,14 +1067,16 @@ class StudioBridgeRuntime:
             list_page = await asyncio.wait_for(session.new_page(videos_url), timeout=15.0)
             list_tab_id = self._page_target_id(list_page, len(self.pages_by_id) + 1)
             self.pages_by_id[list_tab_id] = list_page
-            list_data = await asyncio.wait_for(
-                self._eval_json(list_page, INSPECT_CHANNEL_VIDEOS_JS), timeout=10.0
+            list_data = await self._wait_for_observation(
+                list_page, INSPECT_CHANNEL_VIDEOS_JS, channel_id,
+                lambda obs: obs.get("list_ready") or obs.get("rows"),
             )
         active_ch = list_data.get("active_channel_id")
         if (
             list_data.get("sign_in_required")
             or list_data.get("verification_required")
             or active_ch != channel_id
+            or not (list_data.get("list_ready") or list_data.get("rows"))
         ):
             return {
                 "original_tab_checked": original_checked,
@@ -1154,19 +1186,31 @@ class StudioBridgeRuntime:
             "detail": "checked target channel Studio list; no task-linked video found",
         }
 
+    @staticmethod
+    def _has_verifiable_status(obs: dict[str, Any]) -> bool:
+        return any(
+            obs.get(key) is not None
+            for key in ("processing_state", "publish_state", "visibility", "upload_percent", "checks_state")
+        )
+
     async def query_status(self, req: dict[str, Any]) -> dict[str, Any]:
         cdp_url = str(req.get("cdp_url") or "")
         channel_id = str(req.get("channel_id") or "")
         tab_id = req.get("tab_id")
         video_id = req.get("video_id")
+        if video_id is not None:
+            if not isinstance(video_id, str) or not VIDEO_ID_RE.fullmatch(video_id.strip()):
+                raise ValueError("invalid Studio video ID")
+            video_id = video_id.strip()
 
         session = await self._ensure_session(cdp_url)
         page = None
         resolved_tab_id = tab_id
         if isinstance(tab_id, str) and tab_id.strip():
             page = await self._find_page(tab_id.strip())
-        if page is None and isinstance(video_id, str) and video_id.strip():
-            page = await session.new_page(f"{STUDIO_ORIGIN}/video/{video_id.strip()}/edit")
+        opened_page = page is None and video_id is not None
+        if opened_page:
+            page = await session.new_page(f"{STUDIO_ORIGIN}/video/{video_id}/edit")
             resolved_tab_id = self._page_target_id(page, len(self.pages_by_id) + 1)
             self.pages_by_id[resolved_tab_id] = page
         if page is None:
@@ -1185,11 +1229,14 @@ class StudioBridgeRuntime:
                 "note": "no Studio tab or video ID available to query",
             }
 
-        st = await self._eval_json(
-            page,
-            INSPECT_LIVE_STATUS_JS,
-            str(video_id).strip() if isinstance(video_id, str) else "",
-        )
+        if opened_page:
+            st = await self._wait_for_observation(
+                page, INSPECT_LIVE_STATUS_JS, channel_id,
+                lambda obs: obs.get("video_id") == video_id and self._has_verifiable_status(obs),
+                video_id,
+            )
+        else:
+            st = await self._eval_json(page, INSPECT_LIVE_STATUS_JS, video_id or "")
         active_ch = st.get("active_channel_id")
         obs_vid = st.get("video_id")
         sched_rfc3339 = parse_studio_schedule_to_rfc3339(
@@ -1232,10 +1279,7 @@ class StudioBridgeRuntime:
                 "note": f"Studio active channel ({active_ch}) could not be verified against target channel ({channel_id})",
             }
 
-        has_verifiable_state = any(
-            st.get(k) is not None
-            for k in ("processing_state", "publish_state", "visibility", "upload_percent", "checks_state")
-        ) or sched_rfc3339 is not None
+        has_verifiable_state = self._has_verifiable_status(st) or sched_rfc3339 is not None
         vid_matches = (video_id is None) or (obs_vid == video_id)
         live_verified = bool(obs_vid and vid_matches and has_verifiable_state)
 

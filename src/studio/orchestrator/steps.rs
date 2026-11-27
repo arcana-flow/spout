@@ -168,10 +168,20 @@ pub(super) fn run_step(
                             .map(|b| b.id.clone())
                             .collect();
                         // Strictly validate proposed recovery action against upload intent BEFORE executing!
+                        let modal_or_navigation = matches!(
+                            recovery_studio_action,
+                            StudioAction::DismissDialog | StudioAction::NavigateStudio { .. }
+                        );
+                        let navigation_state =
+                            matches!(recovery_studio_action, StudioAction::NavigateStudio { .. })
+                                .then(|| PageObservation {
+                                    draft_video_id: checkpoint.draft_video_id.clone(),
+                                    ..state.clone()
+                                });
                         validate_action(
                             &recovery_studio_action,
                             intent,
-                            &state,
+                            navigation_state.as_ref().unwrap_or(&state),
                             creation,
                             &allowed_ids,
                         )
@@ -188,7 +198,10 @@ pub(super) fn run_step(
                             .execute_action(
                                 tab_id,
                                 &intent.channel_id,
-                                checkpoint.draft_video_id.as_deref(),
+                                checkpoint
+                                    .draft_video_id
+                                    .as_deref()
+                                    .filter(|_| !modal_or_navigation),
                                 &recovery_studio_action,
                             )
                             .map_err(|b_err| {
@@ -196,9 +209,13 @@ pub(super) fn run_step(
                             })?;
 
                         // Verify resulting state after recovery action BEFORE retrying the step.
-                        let _ = inspect_and_check_gate(
+                        let recovered = inspect_and_check_gate(
                             tab_id, intent, checkpoint, creation, bridge, hooks,
                         )?;
+
+                        if recovery_studio_action == action {
+                            return Ok(recovered);
+                        }
                     }
                 }
             }

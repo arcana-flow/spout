@@ -563,7 +563,7 @@ const buildNodes = () => {
   if (!tab.is_list_tab && state.receipt_visible) {
     nodes.push({
       tag: 'YTCP-VIDEO-SHARE-DIALOG',
-      innerText: state.sched_radio_ticks > 0 ? 'Video scheduled' : `Video saved. Your video is set to ${state.visibility_selected}.`,
+      innerText: state.sched_radio_ticks > 0 ? 'Your video will be published on December 1' : `Video saved. Your video is set to ${state.visibility_selected}.`,
       children: [
         { tag: 'A', attrs: { href: `https://youtu.be/${state.draft_video_id}` }, text: `https://youtu.be/${state.draft_video_id}` }
       ]
@@ -643,7 +643,10 @@ global.__hooks = {
   },
   save_midrolls: () => { state.midrolls_saved = true; },
   check_ad_none: () => { state.ad_none_checked = true; },
-  submit_ad_rating: () => { state.ad_submitted = true; },
+  submit_ad_rating: () => {
+    state.ad_submitted = true;
+    state.ad_submit_calls = (state.ad_submit_calls || 0) + 1;
+  },
   vis_private: () => { state.visibility_selected = 'private'; },
   vis_unlisted: () => { state.visibility_selected = 'unlisted'; },
   vis_public: () => { state.visibility_selected = 'public'; },

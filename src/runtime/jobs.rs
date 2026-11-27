@@ -113,20 +113,23 @@ fn handle_jobs_status(args: JobStatusArgs, json_mode: bool) -> Result<ExitCode, 
                 .unwrap_or_default();
             let tab_id = studio_cp.as_ref().and_then(|c| c.tab_id.clone());
 
-            match (
-                target_cdp,
-                StudioBridgeConfig::from_env().and_then(|c| c.spawn()),
-            ) {
-                (Some(cdp_url), Ok(mut bridge)) => query_studio_live_status(
+            let target = target_cdp.map(|url| {
+                (
+                    url,
+                    StudioBridgeConfig::from_env().and_then(|config| config.spawn()),
+                )
+            });
+            match target {
+                Some((cdp_url, Ok(mut bridge))) => query_studio_live_status(
                     &cdp_url,
                     &channel_id,
                     tab_id.as_deref(),
                     view.video_id.as_deref(),
                     &mut bridge,
                 ),
-                (cdp_opt, Err(err)) => LiveStatusReport {
+                Some((cdp_url, Err(err))) => LiveStatusReport {
                     live_verified: false,
-                    cdp_url: cdp_opt,
+                    cdp_url: Some(cdp_url),
                     tab_id,
                     channel_id: Some(channel_id),
                     video_id: view.video_id.clone(),
@@ -141,7 +144,7 @@ fn handle_jobs_status(args: JobStatusArgs, json_mode: bool) -> Result<ExitCode, 
                         "Studio live status unavailable ({err}); persisted job history retained"
                     )),
                 },
-                (None, Ok(_)) => LiveStatusReport {
+                None => LiveStatusReport {
                     live_verified: false,
                     cdp_url: None,
                     tab_id,

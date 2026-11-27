@@ -1,5 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::cli::Visibility;
 use crate::queue::CreationState;
 use crate::upload;
 
@@ -723,25 +724,31 @@ pub fn run_studio_upload(
                 }
             };
             checkpoint.monetization_applied = true;
+        }
 
-            state = match run_step(
-                "advance_to_ad_suitability",
-                StudioAction::AdvanceWizardStep,
-                &tab_id,
-                intent,
-                state,
-                &mut checkpoint,
-                &creation,
-                bridge,
-                models,
-                hooks,
-            ) {
-                Ok(obs) => obs,
-                Err(outcome) => {
-                    let _ = bridge.detach_keep_alive();
-                    return *outcome;
-                }
-            };
+        if checkpoint.phase.rank() < StudioPhase::AdSuitability.rank()
+            && checkpoint.monetization_applied
+        {
+            if state.wizard_step.as_deref() == Some("monetization") {
+                state = match run_step(
+                    "advance_to_ad_suitability",
+                    StudioAction::AdvanceWizardStep,
+                    &tab_id,
+                    intent,
+                    state,
+                    &mut checkpoint,
+                    &creation,
+                    bridge,
+                    models,
+                    hooks,
+                ) {
+                    Ok(obs) => obs,
+                    Err(outcome) => {
+                        let _ = bridge.detach_keep_alive();
+                        return *outcome;
+                    }
+                };
+            }
 
             checkpoint.phase = StudioPhase::AdSuitability;
             if let Err(err) = hooks.save_checkpoint(&checkpoint) {
@@ -775,7 +782,11 @@ pub fn run_studio_upload(
                 }
             };
             checkpoint.ad_suitability_certified = true;
+        }
 
+        if checkpoint.ad_suitability_certified
+            && state.wizard_step.as_deref() == Some("ad_suitability")
+        {
             state = match run_step(
                 "advance_to_checks",
                 StudioAction::AdvanceWizardStep,
@@ -914,7 +925,11 @@ pub fn run_studio_upload(
         let _ = match run_step(
             "configure_visibility",
             StudioAction::ConfigureVisibility {
-                visibility: intent.visibility,
+                visibility: if intent.publish_at.is_some() {
+                    Visibility::Public
+                } else {
+                    intent.visibility
+                },
             },
             &tab_id,
             intent,

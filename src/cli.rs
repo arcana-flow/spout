@@ -170,7 +170,7 @@ pub struct UploadArgs {
     #[arg(long, value_enum, conflicts_with = "api")]
     pub audience: Option<Audience>,
 
-    /// Optional scheduled publication time (RFC 3339 with timezone/UTC offset; Studio route only).
+    /// Scheduled publication time at minute precision (RFC 3339 with timezone/UTC offset, Studio only).
     #[arg(long = "publish-at", value_name = "RFC3339", conflicts_with = "api")]
     pub publish_at: Option<String>,
 

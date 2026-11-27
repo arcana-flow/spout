@@ -935,6 +935,15 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
         self._run(scenario())
 
     def test_check_evidence_and_query_status_are_honest_and_fail_closed(self) -> None:
+        class DelayedPage(NodeBackedPage):
+            remaining_blank_polls = 2
+
+            async def evaluate(self, js: str, *args: Any) -> str:
+                if self.remaining_blank_polls:
+                    self.remaining_blank_polls -= 1
+                    return json.dumps({"url": "about:blank", "active_channel_id": None, "rows": []})
+                return await super().evaluate(js, *args)
+
         def make_page(url: str, idx: int) -> NodeBackedPage:
             if idx == 1:
                 # Original tab has no video ID (lost before receipt).
@@ -945,7 +954,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 })
             if idx == 2:
                 # Channel video list with ONLY a title match (no draft_video_id / task_token linkage).
-                return NodeBackedPage("tab_list_title_only", {
+                return DelayedPage("tab_list_title_only", {
                     "url": "https://studio.youtube.com/channel/UC_EV_1/videos/upload",
                     "ytcfgChannelId": "UC_EV_1",
                     "nodes": [{
@@ -964,6 +973,15 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     "title": "Sign in - Google Accounts",
                     "nodes": [],
                 })
+            if idx == 5:
+                return DelayedPage("tab_status_ready", {
+                    "url": url,
+                    "ytcfgChannelId": "UC_EV_1",
+                    "nodes": [
+                        {"tag": "SPAN", "id": "visibility-text", "text": "不公开"},
+                        {"tag": "SPAN", "classes": ["publish-status"], "text": "saved"},
+                    ],
+                })
             # Status page with missing video evidence -> MUST NOT infer processing="processing" or publish="saved"!
             return NodeBackedPage("tab_status_empty", {
                 "url": "https://studio.youtube.com/channel/UC_EV_1/videos",
@@ -972,7 +990,9 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             })
 
         factory = FakeBrowserSessionFactory(make_page)
-        rt = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory)
+        rt = studio_runtime.StudioBridgeRuntime(
+            browser_session_cls=factory, details_poll_interval=0, details_max_polls=4
+        )
 
         async def scenario():
             await rt.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_EV_1"})
@@ -1015,6 +1035,18 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             self.assertFalse(st["live_verified"])
             self.assertIsNone(st["processing_state"])
             self.assertIsNone(st["publish_state"])
+
+            with self.assertRaisesRegex(ValueError, "invalid Studio video ID"):
+                await rt.query_status({
+                    "cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_EV_1",
+                    "video_id": "vid/other?x=1",
+                })
+            ready = await rt.query_status({
+                "cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_EV_1",
+                "video_id": "vid_unlisted",
+            })
+            self.assertTrue(ready["live_verified"])
+            self.assertEqual(ready["visibility"], "unlisted")
 
             await rt.detach()
 

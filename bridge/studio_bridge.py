@@ -7,12 +7,12 @@ import json
 import sys
 from typing import Any
 
-from studio_runtime import StudioBridgeRuntime
+_proto_out = sys.stdout
 
 
 def _emit(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    _proto_out.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    _proto_out.flush()
 
 
 def _ok(data: Any) -> None:
@@ -24,6 +24,8 @@ def _err(code: str, message: str) -> None:
 
 
 async def main() -> None:
+    from studio_runtime import StudioBridgeRuntime
+
     runtime = StudioBridgeRuntime()
     loop = asyncio.get_running_loop()
     try:
@@ -75,4 +77,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.stdout = sys.stderr
     asyncio.run(main())

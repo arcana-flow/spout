@@ -123,7 +123,7 @@
         const isDraftRow = hasEditDraftBtn || /\bdraft\b|edit draft|草稿|编辑草稿|編輯草稿/i.test(rVisText);
         let rVis = null;
         if (rVisText.includes("private") || rVisText.includes("私享") || rVisText.includes("私人")) rVis = "private";
-        else if (rVisText.includes("unlisted") || rVisText.includes("不公开列出") || rVisText.includes("不公開")) rVis = "unlisted";
+        else if (rVisText.includes("unlisted") || rVisText.includes("不公开") || rVisText.includes("不公開")) rVis = "unlisted";
         else if (rVisText.includes("public") || rVisText.includes("公开") || rVisText.includes("公開")) rVis = "public";
         let rPub = null;
         if (isDraftRow) rPub = "draft";
@@ -210,7 +210,7 @@
     if (!visibility) {
         const combinedVis = (visText + " " + shareText).toLowerCase();
         if (combinedVis.includes("private") || combinedVis.includes("私享") || combinedVis.includes("私人")) visibility = "private";
-        else if (combinedVis.includes("unlisted") || combinedVis.includes("不公开列出") || combinedVis.includes("不公開")) visibility = "unlisted";
+        else if (combinedVis.includes("unlisted") || combinedVis.includes("不公开") || combinedVis.includes("不公開")) visibility = "unlisted";
         else if (combinedVis.includes("public") || combinedVis.includes("公开") || combinedVis.includes("公開")) visibility = "public";
     }
     if (!visibility) {
@@ -240,8 +240,8 @@
     const pubBadge = document.querySelector('[test-id="publish-status"], .publish-status');
     if (shareStillDraft || (inOpenDraftWizard && !openShareDialog)) {
         publishState = "draft";
-    } else if (openShareDialog && (shareNonDraft || /video processing|still processing.*(?:private|unlisted|public) video|正在处理视频|系统仍在处理你(?:私享|不公开列出|公开)视频|video saved|video published|video scheduled|视频已保存|视频已发布|视频已设为定时发布/i.test(shareText))) {
-        if (/video scheduled|\bscheduled\b|已设为定时发布|定时发布|已排程/i.test(shareText)) publishState = "scheduled";
+    } else if (openShareDialog && (shareNonDraft || /video processing|still processing.*(?:private|unlisted|public) video|正在处理视频|系统仍在处理你(?:私享|不公开列出|公开)视频|video saved|video published|video scheduled|your video will be published|视频将于.+发布|视频已保存|视频已发布|视频已设为定时发布/i.test(shareText))) {
+        if (/your video will be published|视频将于.+发布|video scheduled|\bscheduled\b|已设为定时发布|定时发布|已排程/i.test(shareText)) publishState = "scheduled";
         else if (visibility === "public" || /video published|视频已发布|影片已發布/i.test(shareText)) publishState = "published";
         else publishState = "saved";
     } else if (pubBadge && (pubBadge.textContent || "").trim()) {

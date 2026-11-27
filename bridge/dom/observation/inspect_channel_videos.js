@@ -51,6 +51,9 @@
         active_channel_id: channelId,
         sign_in_required: isSignIn,
         verification_required: isVerify,
+        list_ready: rows.length > 0 || Boolean(document.querySelector(
+            'ytcp-video-section ytcp-empty-state, ytcp-video-section [test-id="empty-video-list"]'
+        )),
         rows: rows
     });
 }
