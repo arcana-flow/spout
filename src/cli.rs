@@ -97,6 +97,24 @@ pub enum Platform {
     YouTube,
 }
 
+/// Selected upload route for a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadRoute {
+    #[default]
+    Studio,
+    Api,
+}
+
+impl UploadRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Api => "api",
+        }
+    }
+}
+
 /// Target audience visibility for an uploaded video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -105,6 +123,16 @@ pub enum Visibility {
     Private,
     Unlisted,
     Public,
+}
+
+/// Explicit audience classification for YouTube Studio (COPPA / Made for Kids).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    #[value(name = "made-for-kids")]
+    MadeForKids,
+    #[value(name = "not-made-for-kids")]
+    NotMadeForKids,
 }
 
 /// Arguments for `spout upload`.
@@ -117,6 +145,10 @@ pub struct UploadArgs {
     /// Target platform.
     #[arg(long, value_enum, default_value_t = Platform::YouTube)]
     pub platform: Platform,
+
+    /// Use the YouTube Data API route instead of the default YouTube Studio route.
+    #[arg(long)]
+    pub api: bool,
 
     /// Target channel name or ID.
     #[arg(long, value_name = "NAME_OR_ID")]
@@ -134,6 +166,18 @@ pub struct UploadArgs {
     #[arg(long, value_enum, default_value_t = Visibility::Private)]
     pub visibility: Visibility,
 
+    /// Explicit audience classification (`made-for-kids` or `not-made-for-kids`; Studio route only).
+    #[arg(long, value_enum, conflicts_with = "api")]
+    pub audience: Option<Audience>,
+
+    /// Optional scheduled publication time (RFC 3339 with timezone/UTC offset; Studio route only).
+    #[arg(long = "publish-at", value_name = "RFC3339", conflicts_with = "api")]
+    pub publish_at: Option<String>,
+
+    /// Local Chrome/Chromium CDP endpoint URL for the Studio route.
+    #[arg(long = "cdp-url", value_name = "URL", conflicts_with = "api")]
+    pub cdp_url: Option<String>,
+
     /// Path to a custom thumbnail image.
     #[arg(long)]
     pub thumbnail: Option<PathBuf>,
@@ -142,13 +186,24 @@ pub struct UploadArgs {
     #[arg(long = "ad-slot", value_name = "SECONDS")]
     pub ad_slots: Vec<u64>,
 
-    /// Content owner ID for advertising settings.
-    #[arg(long = "content-owner")]
+    /// Content owner ID for Content ID advertising settings (API route only).
+    #[arg(long = "content-owner", requires = "api")]
     pub content_owner: Option<String>,
 
     /// Queue the upload to run in the background.
     #[arg(long)]
     pub background: bool,
+}
+
+impl UploadArgs {
+    /// Returns the selected upload route (YouTube Studio by default; API only with `--api`).
+    pub fn route(&self) -> UploadRoute {
+        if self.api {
+            UploadRoute::Api
+        } else {
+            UploadRoute::Studio
+        }
+    }
 }
 
 /// Arguments for `spout jobs`.
@@ -167,13 +222,16 @@ pub enum JobsCommand {
     /// Inspect a specific job.
     Inspect(JobIdArgs),
 
+    /// Query the video's current platform/Studio state for a job.
+    Status(JobStatusArgs),
+
     /// Wait for a job to finish.
     Wait(JobIdArgs),
 
-    /// Cancel a running or queued job.
+    /// Cancel a running, queued, paused, or pending-confirmation job.
     Cancel(JobIdArgs),
 
-    /// Retry a failed, interrupted, or partial job.
+    /// Retry or recover a paused, pending-confirmation, failed, interrupted, or partial job.
     Retry(RetryArgs),
 }
 
@@ -183,6 +241,18 @@ pub struct JobIdArgs {
     /// Job identifier.
     #[arg(value_name = "JOB_ID")]
     pub job_id: String,
+}
+
+/// Arguments for `spout jobs status`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct JobStatusArgs {
+    /// Job identifier.
+    #[arg(value_name = "JOB_ID")]
+    pub job_id: String,
+
+    /// Optional local CDP endpoint override for live Studio verification.
+    #[arg(long = "cdp-url", value_name = "URL")]
+    pub cdp_url: Option<String>,
 }
 
 /// Arguments for `spout jobs retry`.
@@ -195,6 +265,10 @@ pub struct RetryArgs {
     /// Manual reconciliation flags for unconfirmed outcomes.
     #[command(flatten)]
     pub reconciliation: RetryReconciliationArgs,
+
+    /// Explicit audience classification (`made-for-kids` or `not-made-for-kids`; Studio route only).
+    #[arg(long, value_enum)]
+    pub audience: Option<Audience>,
 }
 
 /// Mutually exclusive manual reconciliation flags for `spout jobs retry`.
@@ -519,10 +593,14 @@ mod tests {
             Command::Upload(UploadArgs {
                 video: PathBuf::from("video.mp4"),
                 platform: Platform::YouTube,
+                api: false,
                 channel: None,
                 title: None,
                 description: None,
                 visibility: Visibility::Private,
+                audience: None,
+                publish_at: None,
+                cdp_url: None,
                 thumbnail: None,
                 ad_slots: Vec::new(),
                 content_owner: None,
@@ -530,7 +608,7 @@ mod tests {
             })
         );
 
-        let full = Cli::try_parse_from([
+        let studio_full = Cli::try_parse_from([
             "spout",
             "--json",
             "upload",
@@ -545,32 +623,88 @@ mod tests {
             "Desc",
             "--visibility",
             "unlisted",
+            "--publish-at",
+            "2026-12-01T15:00:00+08:00",
+            "--cdp-url",
+            "http://127.0.0.1:9222",
             "--thumbnail",
             "thumb.png",
             "--ad-slot",
             "15",
             "--ad-slot",
             "90",
-            "--content-owner",
-            "owner-1",
             "--background",
         ])
         .unwrap();
-        assert!(full.json);
+        assert!(studio_full.json);
         assert_eq!(
-            full.command,
+            studio_full.command,
             Command::Upload(UploadArgs {
                 video: PathBuf::from("clip.mp4"),
                 platform: Platform::YouTube,
+                api: false,
                 channel: Some("UC123".to_string()),
                 title: Some("Demo".to_string()),
                 description: Some("Desc".to_string()),
                 visibility: Visibility::Unlisted,
+                audience: None,
+                publish_at: Some("2026-12-01T15:00:00+08:00".to_string()),
+                cdp_url: Some("http://127.0.0.1:9222".to_string()),
                 thumbnail: Some(PathBuf::from("thumb.png")),
                 ad_slots: vec![15, 90],
-                content_owner: Some("owner-1".to_string()),
+                content_owner: None,
                 background: true,
             })
+        );
+
+        let api_full = Cli::try_parse_from([
+            "spout",
+            "--json",
+            "upload",
+            "clip.mp4",
+            "--api",
+            "--channel",
+            "UC123",
+            "--content-owner",
+            "owner-1",
+            "--ad-slot",
+            "30",
+        ])
+        .unwrap();
+        match api_full.command {
+            Command::Upload(args) => {
+                assert_eq!(args.route(), UploadRoute::Api);
+                assert_eq!(args.content_owner.as_deref(), Some("owner-1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Incompatible flag combinations must be rejected.
+        assert!(
+            Cli::try_parse_from([
+                "spout",
+                "upload",
+                "clip.mp4",
+                "--api",
+                "--publish-at",
+                "2026-12-01T15:00:00Z",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "spout",
+                "upload",
+                "clip.mp4",
+                "--api",
+                "--cdp-url",
+                "http://127.0.0.1:9222",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["spout", "upload", "clip.mp4", "--content-owner", "owner-1",])
+                .is_err()
         );
     }
 
@@ -592,6 +726,25 @@ mod tests {
             Command::Jobs(JobsArgs {
                 command: JobsCommand::Inspect(JobIdArgs {
                     job_id: "job-1".to_string(),
+                }),
+            })
+        );
+
+        assert_eq!(
+            Cli::try_parse_from([
+                "spout",
+                "jobs",
+                "status",
+                "job-1",
+                "--cdp-url",
+                "http://127.0.0.1:9222",
+            ])
+            .unwrap()
+            .command,
+            Command::Jobs(JobsArgs {
+                command: JobsCommand::Status(JobStatusArgs {
+                    job_id: "job-1".to_string(),
+                    cdp_url: Some("http://127.0.0.1:9222".to_string()),
                 }),
             })
         );

@@ -1,0 +1,6 @@
+# Pinned upstream Browser Use dependency for Spout's YouTube Studio route.
+# Verified against browser-use==0.13.14 actor API:
+#   - BrowserSession(cdp_url=..., keep_alive=True) attaches to running local Chrome without launching.
+#   - session.new_page(url) / session.get_pages() manages a dedicated Studio tab.
+#   - session.stop() disconnects the CDP session while keeping the user's browser and tab alive.
+browser-use==0.13.14

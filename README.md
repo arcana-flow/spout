@@ -16,11 +16,36 @@ By default Spout stores state under the platform user data directory (`~/.local/
 
 ```text
 $SPOUT_HOME/
-  youtube-client.json   # Google Cloud desktop OAuth client config
+  studio.json           # Optional local CDP endpoint config: {"cdp_url":"http://127.0.0.1:9222"}
+  youtube-client.json   # Google Cloud desktop OAuth client config (API route / channel lookup)
   token.key             # Owner-only 256-bit local encryption key (auto-created)
   tokens.db             # AES-256-GCM encrypted OAuth tokens keyed by channel ID
   queue/                # SQLite job queue, locks, and worker readiness state
 ```
+
+## YouTube Studio Route Setup (Default)
+
+By default, `spout upload` uses the YouTube Studio browser workflow ([ADR 0005](docs/adr/0005-youtube-studio-primary-route.md)). Pass `--api` to pin the existing YouTube Data API route (which has no Python, CDP, or model provider dependency).
+
+1. **Install the pinned local Browser Use bridge dependency** (Python 3.11+):
+   ```sh
+   pip install -r bridge/requirements.txt   # pins browser-use==0.13.14
+   ```
+2. **Enable remote debugging in a running local Chrome or Chromium** and sign in to YouTube Studio. In Chrome 144 or newer, open `chrome://inspect/#remote-debugging`, enable remote debugging, and approve the connection when prompted. For a separate Chrome instance with its own profile, use:
+   ```sh
+   google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.cache/spout/chrome-profile"
+   ```
+   Spout leaves the browser and its Studio tab open after returning.
+3. **Select the local CDP endpoint** (loopback only):
+   - Pass `--cdp-url http://127.0.0.1:9222`, or set `SPOUT_CDP_URL`, or save `{"cdp_url": "http://127.0.0.1:9222"}` in `$SPOUT_HOME/studio.json`.
+   - If omitted, Spout probes local running Chromium instances: auto-selects when exactly 1 is connectable, and requires explicit selection when multiple are running.
+4. **Target channel binding**:
+   - Pass a direct YouTube channel ID (`--channel UC...`) without OAuth, or pass an authorized channel name that resolves uniquely in `spout auth list`.
+   - Before every upload/mutation, Spout verifies that the active Studio channel matches the target channel and pauses the job (`status: paused`) if sign-in, verification, or channel switching is required.
+   - Studio defaults to `--audience not-made-for-kids`. Use `--audience made-for-kids` when the video is made for kids.
+5. **Optional vendor-neutral bounded model roles** (OpenAI-compatible JSON HTTP endpoints; never required for `--api`):
+   - Decision model (selects strictly among predefined Studio branches): `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`.
+   - General recovery model (diagnoses unexpected UI failures and proposes bounded recovery actions validated against upload intent before execution): `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`.
 
 ## Google OAuth Client Setup
 
@@ -52,21 +77,30 @@ spout auth login --json --channel-id UC123
 spout auth list
 spout auth list --json
 
-# Foreground upload (persists job record and streams progress to stderr)
-spout upload clip.mp4 --channel "My Channel" --title "Demo" --visibility unlisted \
+# Foreground YouTube Studio upload (default route; accepts direct UC... channel ID or authorized name)
+spout upload clip.mp4 --channel UC123 --title "Demo" --visibility private \
+  --thumbnail thumb.png --cdp-url http://127.0.0.1:9222
+
+# Scheduled Studio upload (publication time MUST include timezone or UTC offset)
+spout upload clip.mp4 --channel UC123 --publish-at 2026-12-01T15:30:00+08:00 \
+  --ad-slot 45 --ad-slot 125
+
+# Explicit YouTube Data API route (pins API route; no Python/CDP/model dependency)
+spout upload clip.mp4 --api --channel "My Channel" --title "Demo" --visibility unlisted \
   --thumbnail thumb.png --ad-slot 30 --ad-slot 90
 
-# Background upload via detached serial queue worker
+# Background upload via detached serial queue worker (retains selected route & CDP instance)
 spout upload clip.mp4 --channel UC123 --background --json
 
-# Inspect and manage jobs
+# Inspect, query live Studio status, and manage jobs
 spout jobs list --json
 spout jobs inspect <JOB_ID> --json
+spout jobs status <JOB_ID> --json
 spout jobs wait <JOB_ID> --json
 spout jobs cancel <JOB_ID> --json
 spout jobs retry <JOB_ID> --json
 
-# Checked reconciliation for unconfirmed outcomes
+# Checked reconciliation for unconfirmed / pending_confirmation outcomes (stays on original route)
 spout jobs retry <JOB_ID> --confirmed-no-video --json
 spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 ```
@@ -74,9 +108,15 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 ## Runtime Environment Variables
 
 - `SPOUT_HOME`: Override local state directory.
+- `SPOUT_CDP_URL`: Default local loopback CDP endpoint URL for the Studio route.
+- `SPOUT_CDP_DISCOVERY_URLS`: Comma-separated local loopback CDP endpoints to probe during discovery.
+- `SPOUT_STUDIO_PYTHON`: Override the Python executable used to launch `bridge/studio_bridge.py` (default `python3` on Unix, `python` on Windows).
+- `SPOUT_STUDIO_BRIDGE_SCRIPT` / `SPOUT_STUDIO_BRIDGE_BIN`: Override the Studio bridge script or executable path.
+- `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio decision model role.
+- `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio recovery model role.
 - `SPOUT_YOUTUBE_CLIENT_FILE`: Override OAuth client JSON path.
 - `SPOUT_YOUTUBE_PARTNER_SCOPE`: Default `--partner` (`1`/`true`/`yes`) for `auth login`.
-- `SPOUT_YOUTUBE_CONTENT_OWNER`: Default `--content-owner` for `upload`.
+- `SPOUT_YOUTUBE_CONTENT_OWNER`: Default `--content-owner` for `--api` uploads.
 - `SPOUT_YOUTUBE_UPLOAD_BASE_URL`, `SPOUT_YOUTUBE_API_BASE_URL`, `SPOUT_YOUTUBE_PARTNER_BASE_URL`: Override YouTube upload/post-upload API base URLs (`https`, or `http` for loopback hosts only; no userinfo, query strings, or fragments). OAuth endpoints continue to come from `youtube-client.json`.
 - `SPOUT_YOUTUBE_CHUNK_SIZE`: Override resumable upload chunk size in bytes (`1`..`67108864`, rounded up to 256 KiB multiples).
 - `SPOUT_YOUTUBE_RETRY_BASE_DELAY_MS`: Override upload retry base delay in milliseconds (`0`..`30000`).
@@ -86,6 +126,7 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 ## Known v1 Runtime Limits
 
 - **Platform scope**: Only YouTube is supported in v1; YouTube Shorts-specific compatibility and verification are out of scope.
+- **Live YouTube Studio DOM selectors**: `bridge/studio_bridge.py` implements full observation, action, schedule, monetization/mid-roll, evidence, and live status DOM logic verified against offline JS-DOM fixtures and the `browser-use==0.13.14` CDP session contract, and fails closed on missing selectors. However, the YouTube Studio polymer/`ytcp-*` CSS selectors still require live verification against current YouTube Studio markup on a user-designated test channel before relying on them in production.
 - **Reboots.** Job history and checkpoints persist across reboots. Unfinished running jobs are marked `interrupted`, and in-flight HTTP upload sessions do not resume across process restarts. Retrying a job uploads the file again if Spout confirmed that no video was created, or resumes pending post-upload settings if the video ID is known. If creation is unconfirmed, check YouTube Studio first, then retry with `--confirmed-no-video` or `--verified-video-id <VIDEO_ID>` based on what you find.
 - **Queue concurrency**: Background jobs execute serially in submission order on a single host; foreground uploads can run concurrently alongside the background queue.
 - **Local key security**: Anyone with access to both `tokens.db` and `token.key` can decrypt stored OAuth tokens.

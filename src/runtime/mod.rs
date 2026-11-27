@@ -12,18 +12,30 @@ use serde::Serialize;
 
 use crate::auth::{self, AuthError, ChannelInfo, LoginOptions, WorkerReadyPayload};
 use crate::cli::{
-    AuthCommand, AuthLoginArgs, AuthWorkerArgs, Cli, Command, JobsCommand, Platform, RetryArgs,
-    RetryReconciliation, SourceFileError, UploadArgs, UploadSourceSnapshots,
+    AuthCommand, AuthLoginArgs, AuthWorkerArgs, Cli, Command, JobStatusArgs, JobsCommand, Platform,
+    RetryArgs, RetryReconciliation, SourceFileError, UploadArgs, UploadRoute,
+    UploadSourceSnapshots,
 };
-use crate::queue::{CheckedCreation, EnsureWorkerResult, Job, JobStatus, Queue, QueueError};
+use crate::queue::{
+    CheckedCreation, CreationState, EnsureWorkerResult, Job, JobStatus, Queue, QueueError,
+};
+use crate::studio::LiveStatusReport;
+use crate::studio::bridge::StudioBridgeConfig;
+use crate::studio::cdp::{resolve_cdp_endpoint, validate_local_cdp_url};
+use crate::studio::models::ModelRolesConfig;
+use crate::studio::orchestrator::{check_unconfirmed_evidence, query_studio_live_status};
+use crate::studio::schedule::parse_publish_at;
+use crate::studio::validator::{is_valid_channel_id, is_valid_video_id};
 use crate::upload::YouTube;
 
 use execution::{
-    BlockedInfo, JobPayload, execute_upload_job, prepare_retry_checkpoint, resolve_title,
+    BlockedInfo, JobPayload, ProgressCallback, execute_upload_job, job_route,
+    prepare_retry_checkpoint, resolve_studio_checkpoint, resolve_title,
 };
 use output::{
-    AuthListOutput, ErrorOutput, JobView, JobsListOutput, QueuedJobOutput, WorkerReadiness,
-    print_auth_list_text, print_job_text, print_jobs_list_text, print_json, print_queued_job_text,
+    AuthListOutput, ErrorOutput, JobStatusOutput, JobView, JobsListOutput, QueuedJobOutput,
+    WorkerReadiness, print_auth_list_text, print_job_status_text, print_job_text,
+    print_jobs_list_text, print_json, print_queued_job_text,
 };
 
 const DEFAULT_UPLOAD_BASE_URL: &str = "https://www.googleapis.com/upload/youtube/v3";
@@ -256,6 +268,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, RuntimeError> {
         Command::Jobs(jobs_args) => match jobs_args.command {
             JobsCommand::List => handle_jobs_list(json_mode),
             JobsCommand::Inspect(id_args) => handle_jobs_inspect(&id_args.job_id, json_mode),
+            JobsCommand::Status(status_args) => handle_jobs_status(status_args, json_mode),
             JobsCommand::Wait(id_args) => handle_jobs_wait(&id_args.job_id, json_mode),
             JobsCommand::Cancel(id_args) => handle_jobs_cancel(&id_args.job_id, json_mode),
             JobsCommand::Retry(retry_args) => handle_jobs_retry(retry_args, json_mode),
@@ -308,6 +321,66 @@ pub fn resolve_channel(
             "authorized channel '{selector}' not found (available: {})",
             format_channel_choices(channels)
         ))),
+        _ => {
+            let owned: Vec<ChannelInfo> = name_matches.into_iter().cloned().collect();
+            Err(RuntimeError::InvalidInput(format!(
+                "channel name '{selector}' is ambiguous ({}); specify the exact channel ID",
+                format_channel_choices(&owned)
+            )))
+        }
+    }
+}
+
+/// Resolves a target channel for the YouTube Studio route.
+///
+/// Accepts a direct channel ID (`UC...`) without requiring OAuth login. Channel names must
+/// resolve uniquely to a locally authorized channel ID.
+pub fn resolve_studio_channel(
+    requested: Option<&str>,
+    channels: &[ChannelInfo],
+) -> Result<ChannelInfo, RuntimeError> {
+    let Some(raw) = requested else {
+        if channels.len() == 1 {
+            return Ok(channels[0].clone());
+        }
+        if channels.is_empty() {
+            return Err(RuntimeError::InvalidInput(
+                "specify --channel <CHANNEL_ID_OR_NAME> (Studio accepts a direct YouTube channel ID starting with UC or an authorized channel name)".to_string(),
+            ));
+        }
+        return Err(RuntimeError::InvalidInput(format!(
+            "multiple authorized channels found ({}); specify --channel <NAME_OR_ID>",
+            format_channel_choices(channels)
+        )));
+    };
+
+    let selector = raw.trim();
+    if selector.is_empty() {
+        return Err(RuntimeError::InvalidInput(
+            "--channel must not be empty".to_string(),
+        ));
+    }
+
+    if let Some(exact_id) = channels.iter().find(|ch| ch.id == selector) {
+        return Ok(exact_id.clone());
+    }
+
+    let name_matches: Vec<&ChannelInfo> =
+        channels.iter().filter(|ch| ch.name == selector).collect();
+    match name_matches.len() {
+        1 => Ok(name_matches[0].clone()),
+        0 => {
+            if is_valid_channel_id(selector) {
+                Ok(ChannelInfo {
+                    id: selector.to_string(),
+                    name: selector.to_string(),
+                })
+            } else {
+                Err(RuntimeError::InvalidInput(format!(
+                    "channel name '{selector}' does not resolve uniquely to a trusted channel ID; authorize the channel with `spout auth login` or pass a direct channel ID starting with UC"
+                )))
+            }
+        }
         _ => {
             let owned: Vec<ChannelInfo> = name_matches.into_iter().cloned().collect();
             Err(RuntimeError::InvalidInput(format!(
@@ -468,6 +541,21 @@ fn handle_auth_list(json_mode: bool) -> Result<ExitCode, RuntimeError> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn generate_task_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(nanos);
+    format!("st_{nanos:x}_{:016x}", hasher.finish())
+}
+
 fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
     if args.platform != Platform::YouTube {
         return Err(RuntimeError::InvalidInput(
@@ -475,33 +563,98 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
         ));
     }
 
-    let channels = auth::list_channels()?;
-    let channel = resolve_channel(args.channel.as_deref(), &channels)?;
+    let route = args.route();
     let snapshots = UploadSourceSnapshots::from_upload_args(&args)?;
     let title = resolve_title(args.title, &snapshots.video.canonical_path)
         .map_err(RuntimeError::InvalidInput)?;
     let description = args.description.unwrap_or_default();
-    let content_owner = match args.content_owner {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+
+    let (channel, publish_at, cdp_url, task_token, content_owner, api_client_cfg) = match route {
+        UploadRoute::Api => {
+            if args.publish_at.is_some() {
                 return Err(RuntimeError::InvalidInput(
-                    "--content-owner must not be empty".to_string(),
+                    "--publish-at is only supported on the default YouTube Studio route (omit --api)".to_string(),
                 ));
             }
-            Some(trimmed.to_string())
+            if args.cdp_url.is_some() {
+                return Err(RuntimeError::InvalidInput(
+                    "--cdp-url is only supported on the default YouTube Studio route (omit --api)"
+                        .to_string(),
+                ));
+            }
+            let channels = auth::list_channels()?;
+            let channel = resolve_channel(args.channel.as_deref(), &channels)?;
+            let content_owner = match args.content_owner {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(RuntimeError::InvalidInput(
+                            "--content-owner must not be empty".to_string(),
+                        ));
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => non_empty_env("SPOUT_YOUTUBE_CONTENT_OWNER"),
+            };
+            let cfg = if args.background {
+                None
+            } else {
+                Some(UploadClientConfig::from_env()?)
+            };
+            (channel, None, None, None, content_owner, cfg)
         }
-        None => non_empty_env("SPOUT_YOUTUBE_CONTENT_OWNER"),
+        UploadRoute::Studio => {
+            if args.content_owner.is_some() {
+                return Err(RuntimeError::InvalidInput(
+                    "--content-owner is only supported with --api".to_string(),
+                ));
+            }
+            let validated_publish_at = match args.publish_at {
+                Some(raw) => {
+                    let parsed = parse_publish_at(&raw).map_err(RuntimeError::InvalidInput)?;
+                    Some(parsed.raw)
+                }
+                None => None,
+            };
+            let channels = auth::list_channels().unwrap_or_default();
+            let channel = resolve_studio_channel(args.channel.as_deref(), &channels)?;
+            let state_dir = auth::state_dir()?;
+            let selected_cdp = resolve_cdp_endpoint(args.cdp_url.as_deref(), &state_dir)
+                .map_err(RuntimeError::InvalidInput)?;
+            // Validate optional model role URLs before persisting any job.
+            let _ = ModelRolesConfig::from_env().map_err(RuntimeError::InvalidInput)?;
+            (
+                channel,
+                validated_publish_at,
+                Some(selected_cdp),
+                Some(generate_task_token()),
+                None,
+                None,
+            )
+        }
+    };
+
+    let persisted_audience = match route {
+        UploadRoute::Studio => Some(
+            args.audience
+                .unwrap_or(crate::cli::Audience::NotMadeForKids),
+        ),
+        UploadRoute::Api => None,
     };
 
     let payload = JobPayload {
         platform: args.platform,
+        route,
         channel_id: channel.id,
         channel_name: channel.name,
         title,
         description,
         category_id: None,
         visibility: args.visibility,
+        audience: persisted_audience,
+        publish_at,
+        cdp_url,
+        task_token,
         ad_slots: args.ad_slots,
         content_owner,
         snapshots,
@@ -516,24 +669,31 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
         return finalize_queued_job(&queue, job, None, &spawn_cfg, json_mode);
     }
 
-    let client_cfg = UploadClientConfig::from_env()?;
     let queue = Queue::open(queue_dir()?)?;
     let running = queue.start_foreground(payload_val)?;
     let job_id = running.id().to_string();
 
-    let mut progress_printer = |ack: u64, total: u64| {
+    let mut bytes_printer = |ack: u64, total: u64| {
         if !json_mode {
             eprintln!("Uploaded {ack}/{total} bytes");
         }
     };
-    let cb: Option<&mut dyn FnMut(u64, u64)> = if json_mode {
+    let mut percent_printer = |pct: u8| {
+        if !json_mode {
+            eprintln!("Studio upload progress: {pct}%");
+        }
+    };
+    let progress_cb = if json_mode {
         None
     } else {
-        Some(&mut progress_printer)
+        match route {
+            UploadRoute::Api => Some(ProgressCallback::Bytes(&mut bytes_printer)),
+            UploadRoute::Studio => Some(ProgressCallback::Percent(&mut percent_printer)),
+        }
     };
 
     let completed = running
-        .execute(|rj| execute_upload_job(rj, &client_cfg, cb))
+        .execute(|rj| execute_upload_job(rj, api_client_cfg.as_ref(), progress_cb))
         .map_err(|err| RuntimeError::PostPersist {
             job_id: job_id.clone(),
             message: err.to_string(),
@@ -590,6 +750,126 @@ fn handle_jobs_inspect(job_id: &str, json_mode: bool) -> Result<ExitCode, Runtim
     Ok(ExitCode::SUCCESS)
 }
 
+fn handle_jobs_status(args: JobStatusArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
+    let queue = Queue::open(queue_dir()?)?;
+    let job = queue
+        .get(&args.job_id)?
+        .ok_or_else(|| QueueError::JobNotFound(args.job_id.clone()))?;
+    let lineage_ids: Vec<String> = queue
+        .retry_lineage(&args.job_id)?
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    let view = JobView::from_job(job.clone(), Some(lineage_ids));
+    let route = view.route;
+
+    let live_status = match route {
+        UploadRoute::Api => LiveStatusReport {
+            live_verified: false,
+            cdp_url: None,
+            tab_id: None,
+            channel_id: serde_json::from_value::<JobPayload>(job.payload.clone())
+                .ok()
+                .map(|p| p.channel_id),
+            video_id: view.video_id.clone(),
+            studio_url: view.studio_url.clone(),
+            upload_percent: None,
+            processing_state: None,
+            publish_state: Some(job.status.as_str().to_string()),
+            visibility: None,
+            scheduled_publish_at: None,
+            checks_state: None,
+            note: Some(
+                "API route job; live Studio browser query does not apply (showing persisted state)"
+                    .to_string(),
+            ),
+        },
+        UploadRoute::Studio => {
+            let payload = serde_json::from_value::<JobPayload>(job.payload.clone()).ok();
+            let studio_cp = payload.as_ref().map(|p| resolve_studio_checkpoint(&job, p));
+            let cdp_override = match args.cdp_url.as_deref() {
+                Some(raw) => Some(validate_local_cdp_url(raw).map_err(RuntimeError::InvalidInput)?),
+                None => None,
+            };
+            let target_cdp = cdp_override
+                .or_else(|| payload.as_ref().and_then(|p| p.cdp_url.clone()))
+                .or_else(|| studio_cp.as_ref().map(|c| c.cdp_url.clone()))
+                .filter(|s| !s.is_empty());
+            let channel_id = payload
+                .as_ref()
+                .map(|p| p.channel_id.clone())
+                .unwrap_or_default();
+            let tab_id = studio_cp.as_ref().and_then(|c| c.tab_id.clone());
+
+            match (
+                target_cdp,
+                StudioBridgeConfig::from_env().and_then(|c| c.spawn()),
+            ) {
+                (Some(cdp_url), Ok(mut bridge)) => query_studio_live_status(
+                    &cdp_url,
+                    &channel_id,
+                    tab_id.as_deref(),
+                    view.video_id.as_deref(),
+                    &mut bridge,
+                ),
+                (cdp_opt, Err(err)) => LiveStatusReport {
+                    live_verified: false,
+                    cdp_url: cdp_opt,
+                    tab_id,
+                    channel_id: Some(channel_id),
+                    video_id: view.video_id.clone(),
+                    studio_url: view.studio_url.clone(),
+                    upload_percent: view.upload_percent,
+                    processing_state: None,
+                    publish_state: None,
+                    visibility: None,
+                    scheduled_publish_at: view.scheduled_publish_at.clone(),
+                    checks_state: None,
+                    note: Some(format!(
+                        "Studio live status unavailable ({err}); persisted job history retained"
+                    )),
+                },
+                (None, Ok(_)) => LiveStatusReport {
+                    live_verified: false,
+                    cdp_url: None,
+                    tab_id,
+                    channel_id: Some(channel_id),
+                    video_id: view.video_id.clone(),
+                    studio_url: view.studio_url.clone(),
+                    upload_percent: view.upload_percent,
+                    processing_state: None,
+                    publish_state: None,
+                    visibility: None,
+                    scheduled_publish_at: view.scheduled_publish_at.clone(),
+                    checks_state: None,
+                    note: Some(
+                        "no CDP endpoint recorded for job; persisted job history retained"
+                            .to_string(),
+                    ),
+                },
+            }
+        }
+    };
+
+    let out = JobStatusOutput {
+        job_id: view.job_id.clone(),
+        route,
+        status: job.status,
+        video_id: view.video_id.clone(),
+        studio_url: view.studio_url.clone(),
+        receipt: view.receipt.clone(),
+        live_status,
+        job: view,
+    };
+
+    if json_mode {
+        print_json(&out).map_err(RuntimeError::Internal)?;
+    } else {
+        print_job_status_text(&out);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn handle_jobs_wait(job_id: &str, json_mode: bool) -> Result<ExitCode, RuntimeError> {
     let queue = Queue::open(queue_dir()?)?;
     let job = queue.wait(job_id, None)?;
@@ -617,7 +897,7 @@ fn handle_jobs_cancel(job_id: &str, json_mode: bool) -> Result<ExitCode, Runtime
 fn handle_jobs_retry(args: RetryArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
     let spawn_cfg = WorkerSpawnConfig::from_env()?;
     let mut confirmed_no_video = false;
-    let checked = match args.reconciliation_mode() {
+    let mut checked = match args.reconciliation_mode() {
         None => None,
         Some(RetryReconciliation::ConfirmedNoVideo) => {
             confirmed_no_video = true;
@@ -635,6 +915,84 @@ fn handle_jobs_retry(args: RetryArgs, json_mode: bool) -> Result<ExitCode, Runti
     };
 
     let queue = Queue::open(queue_dir()?)?;
+    let mut discovered_draft_id: Option<String> = None;
+    let mut submission_confirmed_override = false;
+
+    // For unconfirmed or post-file Studio jobs retried without manual flags:
+    // - If pre-submit and already bound to its original tab + draft video ID, resume that same
+    //   draft without clearing `CreationState::Unconfirmed`.
+    // - Otherwise run a read-only check on the original tab and target channel. A title match alone
+    //   is rejected; unresolved outcomes stay pending confirmation without creating a duplicate video.
+    if checked.is_none()
+        && let Some(source) = queue.get(&args.job_id)?
+        && job_route(&source) == UploadRoute::Studio
+        && let Ok(payload) = serde_json::from_value::<JobPayload>(source.payload.clone())
+    {
+        let cp = resolve_studio_checkpoint(&source, &payload);
+        let post_file = source.creation == CreationState::Unconfirmed
+            || cp.phase.rank() >= crate::studio::StudioPhase::Transferring.rank();
+        if post_file {
+            if cp.phase.rank() < crate::studio::StudioPhase::SubmissionUnconfirmed.rank()
+                && cp.tab_id.is_some()
+                && cp.draft_video_id.is_some()
+            {
+                checked = Some(CheckedCreation::ResumeUnconfirmed);
+            } else if !cp.cdp_url.is_empty()
+                && let Ok(cfg) = StudioBridgeConfig::from_env()
+                && let Ok(mut bridge) = cfg.spawn()
+            {
+                let filename = payload
+                    .snapshots
+                    .video
+                    .canonical_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                match check_unconfirmed_evidence(
+                    &cp.cdp_url,
+                    &payload.channel_id,
+                    cp.tab_id.as_deref(),
+                    cp.draft_video_id.as_deref(),
+                    &cp.task_token,
+                    filename,
+                    &payload.title,
+                    &mut bridge,
+                ) {
+                    Ok(ev) => {
+                        if ev.task_linked
+                            && !ev.title_match_only
+                            && ev.channel_id.as_deref() == Some(payload.channel_id.as_str())
+                            && let Some(vid) =
+                                ev.video_id.as_deref().filter(|v| is_valid_video_id(v))
+                            && cp
+                                .draft_video_id
+                                .as_deref()
+                                .is_none_or(|bound| bound == vid)
+                        {
+                            if ev.submission_confirmed {
+                                checked = Some(CheckedCreation::Known(vid.to_string()));
+                                submission_confirmed_override = true;
+                            } else if cp.tab_id.is_some()
+                                && cp.phase.rank()
+                                    < crate::studio::StudioPhase::SubmissionUnconfirmed.rank()
+                            {
+                                checked = Some(CheckedCreation::ResumeUnconfirmed);
+                                discovered_draft_id = Some(vid.to_string());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Err(RuntimeError::InvalidInput(format!(
+                            "cannot verify unconfirmed Studio job {} before retry ({err}); approve Chrome remote debugging or retry explicitly with --verified-video-id <VIDEO_ID> or --confirmed-no-video",
+                            args.job_id
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let audience_override = args.audience;
     let retried = queue.retry_with(
         &args.job_id,
         checked,
@@ -645,6 +1003,9 @@ fn handle_jobs_retry(args: RetryArgs, json_mode: bool) -> Result<ExitCode, Runti
                 next_creation,
                 default_cp,
                 confirmed_no_video,
+                audience_override,
+                discovered_draft_id.as_deref(),
+                submission_confirmed_override,
             )
         },
     )?;
@@ -653,9 +1014,8 @@ fn handle_jobs_retry(args: RetryArgs, json_mode: bool) -> Result<ExitCode, Runti
 }
 
 fn handle_queue_worker() -> Result<ExitCode, RuntimeError> {
-    let client_cfg = UploadClientConfig::from_env()?;
     let queue = Queue::open(queue_dir()?)?;
-    queue.run_worker(|running| execute_upload_job(running, &client_cfg, None))?;
+    queue.run_worker(|running| execute_upload_job(running, None, None))?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -825,12 +1185,17 @@ mod tests {
     fn sample_payload(video_path: PathBuf, thumb_path: Option<PathBuf>) -> JobPayload {
         JobPayload {
             platform: Platform::YouTube,
+            route: UploadRoute::Api,
             channel_id: "UC_1".to_string(),
             channel_name: "Main".to_string(),
             title: "Demo".to_string(),
             description: String::new(),
             category_id: None,
             visibility: crate::cli::Visibility::Public,
+            audience: None,
+            publish_at: None,
+            cdp_url: None,
+            task_token: None,
             ad_slots: vec![],
             content_owner: None,
             snapshots: UploadSourceSnapshots {
@@ -1124,7 +1489,16 @@ mod tests {
                 &fg_blk_id,
                 None,
                 |source, lineage, next_creation, default_cp| {
-                    prepare_retry_checkpoint(source, lineage, next_creation, default_cp, false)
+                    prepare_retry_checkpoint(
+                        source,
+                        lineage,
+                        next_creation,
+                        default_cp,
+                        false,
+                        None,
+                        None,
+                        false,
+                    )
                 },
             )
             .unwrap_err();
@@ -1219,7 +1593,16 @@ mod tests {
                 &fg_part_id,
                 None,
                 |source, lineage, next_creation, default_cp| {
-                    prepare_retry_checkpoint(source, lineage, next_creation, default_cp, false)
+                    prepare_retry_checkpoint(
+                        source,
+                        lineage,
+                        next_creation,
+                        default_cp,
+                        false,
+                        None,
+                        None,
+                        false,
+                    )
                 },
             )
             .unwrap();
@@ -1318,7 +1701,16 @@ mod tests {
                 &fg_unc_id,
                 None,
                 |source, lineage, next_creation, default_cp| {
-                    prepare_retry_checkpoint(source, lineage, next_creation, default_cp, false)
+                    prepare_retry_checkpoint(
+                        source,
+                        lineage,
+                        next_creation,
+                        default_cp,
+                        false,
+                        None,
+                        None,
+                        false,
+                    )
                 },
             )
             .unwrap_err();
@@ -1344,7 +1736,16 @@ mod tests {
                 handles.push(thread::spawn(move || {
                     b.wait();
                     q.retry_with(&id, None, |source, lineage, next_creation, default_cp| {
-                        prepare_retry_checkpoint(source, lineage, next_creation, default_cp, false)
+                        prepare_retry_checkpoint(
+                            source,
+                            lineage,
+                            next_creation,
+                            default_cp,
+                            false,
+                            None,
+                            None,
+                            false,
+                        )
                     })
                 }));
             }
@@ -1485,7 +1886,16 @@ mod tests {
                 &first_done.id,
                 None,
                 |source, lineage, next_creation, default_cp| {
-                    prepare_retry_checkpoint(source, lineage, next_creation, default_cp, false)
+                    prepare_retry_checkpoint(
+                        source,
+                        lineage,
+                        next_creation,
+                        default_cp,
+                        false,
+                        None,
+                        None,
+                        false,
+                    )
                 },
             )
             .unwrap();
