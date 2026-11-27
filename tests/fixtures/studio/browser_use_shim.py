@@ -107,7 +107,7 @@ class _NodePage:
                 "fn": js,
                 "args": list(args),
             }),
-            text=True,
+            encoding="utf-8",
             capture_output=True,
             check=True,
         )
