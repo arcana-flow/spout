@@ -8,6 +8,9 @@ class FakeEvent {
 global.Event = FakeEvent;
 
 class FakeElement {
+  get innerText() { return this.renderedText ?? this.textContent; }
+  set innerText(value) { this.renderedText = undefined; this.textContent = value; }
+
   constructor(spec) {
     this.tagName = (spec.tag || 'DIV').toUpperCase();
     this.id = spec.id || '';
@@ -15,7 +18,7 @@ class FakeElement {
     this.style = Object.assign({}, spec.style || {});
     this.classes = new Set(spec.classes || []);
     this.textContent = spec.text || '';
-    this.innerText = spec.innerText !== undefined ? spec.innerText : (spec.text || '');
+    this.renderedText = spec.innerText;
     this.value = spec.value !== undefined ? spec.value : '';
     this.checked = Boolean(spec.checked);
     this.clicks = Number(spec.clicks || 0);

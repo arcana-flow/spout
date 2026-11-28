@@ -44,6 +44,20 @@
         el && (el.hasAttribute("checked") || el.getAttribute("aria-checked") === "true" || el.checked === true)
     );
     const isUsable = (el) => Boolean(el && !isNav(el) && isVisible(el) && !isDisabled(el));
+    const midrollDialog = () => [...document.querySelectorAll('[role="dialog"], dialog, tp-yt-paper-dialog')]
+        .find(el => isVisible(el) && (
+            norm(el.getAttribute("aria-label")) === "mid-roll ad slots"
+            || norm(document.getElementById?.(el.getAttribute("aria-labelledby"))?.textContent) === "mid-roll ad slots"
+            || [...el.querySelectorAll('h1, h2, h3, [role="heading"]')]
+                .some(heading => norm(heading.textContent) === "mid-roll ad slots" && isVisible(heading))
+        ));
+    const midrollsIneligible = () => {
+        const dialog = document.querySelector("ytcp-uploads-dialog");
+        if (!isWizardDialogVisible(dialog)) return false;
+        return Array.from(dialog.querySelectorAll("*")).some(el =>
+            norm(el.textContent) === "only videos longer than 8 minutes are eligible for mid-roll ads during video"
+            && isVisible(el));
+    };
     const isFilePickerReady = () => {
         const inputs = document.querySelectorAll(
             'ytcp-uploads-dialog input[type="file"][name="Filedata"], ytcp-uploads-file-picker input[type="file"], input[type="file"][name="Filedata"]'

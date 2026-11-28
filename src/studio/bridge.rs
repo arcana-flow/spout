@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::validator::{StudioAction, is_valid_tab_id, sanitize_untrusted_text};
 use super::{EvidenceReport, LiveStatusReport, PageObservation};
 
-const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(25);
+// Give Python's ten-minute Studio operation deadline time to return its error.
+const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(610);
 const DEFAULT_READONLY_TIMEOUT: Duration = Duration::from_secs(20);
 const DETACH_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
@@ -335,7 +335,7 @@ impl ProcessStudioBridge {
     }
 
     fn call_attach(&mut self, request: &Value) -> Result<Value, BridgeError> {
-        let timeout = env_duration_ms("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", DEFAULT_ATTACH_TIMEOUT);
+        let timeout = env_duration_ms("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", DEFAULT_BRIDGE_TIMEOUT);
         self.call_with_timeout(request, timeout)
     }
 

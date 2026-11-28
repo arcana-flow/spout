@@ -92,6 +92,8 @@ pub struct StudioCheckpoint {
     #[serde(default)]
     pub monetization_applied: bool,
     #[serde(default)]
+    pub midrolls_skipped: bool,
+    #[serde(default)]
     pub ad_suitability_certified: bool,
     #[serde(default)]
     pub verified_schedule_utc: Option<String>,
@@ -114,6 +116,7 @@ impl StudioCheckpoint {
             phase: StudioPhase::Init,
             upload_percent: 0,
             monetization_applied: false,
+            midrolls_skipped: false,
             ad_suitability_certified: false,
             verified_schedule_utc: None,
             audience: None,
@@ -189,6 +192,8 @@ pub struct PageObservation {
     pub upload_percent: Option<u8>,
     #[serde(default)]
     pub monetization_enabled: bool,
+    #[serde(default)]
+    pub midrolls_skipped: bool,
     #[serde(default)]
     pub ad_suitability_required: bool,
     #[serde(default)]

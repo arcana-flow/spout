@@ -295,6 +295,15 @@ pub fn print_job_text(view: &JobView) {
     if let Some(true) = view.ads_skipped {
         println!("Ads: skipped (permission unavailable)");
     }
+    if job
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.get("midrolls_skipped"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        println!("Mid-roll ads: skipped (video ineligible in YouTube Studio)");
+    }
     if let Some(ref err) = job.error {
         println!("Error: {err}");
     }

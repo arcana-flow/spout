@@ -17,11 +17,38 @@ import subprocess
 import sys
 import unittest
 from typing import Any
+from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "bridge"))
 
 import studio_runtime  # noqa: E402
+
+
+class StudioPollingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_production_poll_backs_off_until_deadline(self) -> None:
+        runtime = studio_runtime.StudioBridgeRuntime()
+        elapsed = 0.0
+        delays = []
+
+        def now() -> float:
+            return elapsed
+
+        async def sleep(delay: float) -> None:
+            nonlocal elapsed
+            delays.append(delay)
+            elapsed += delay
+
+        with (
+            patch.object(studio_runtime, "STUDIO_OPERATION_TIMEOUT", 15),
+            patch.object(asyncio, "get_running_loop", return_value=SimpleNamespace(time=now)),
+            patch.object(asyncio, "sleep", side_effect=sleep),
+        ):
+            probes = [attempt async for attempt in runtime._poll(2, 0.5)]
+
+        self.assertEqual(probes, [0, 1, 2, 3, 4, 5])
+        self.assertEqual(delays, [0.5, 1, 2, 4, 5, 2.5])
 
 
 NODE_DOM_RUNNER = (REPO_ROOT / "tests" / "fixtures" / "studio" / "observation_dom.js").read_text(encoding="utf-8")
@@ -177,10 +204,10 @@ class StudioBridgePureHelpersTest(unittest.TestCase):
         self.assertIsNone(studio_runtime.parse_studio_schedule_to_rfc3339(None, "15:30", "UTC+08:00"))
 
     def test_midroll_timestamp_formatting(self) -> None:
-        self.assertEqual(studio_runtime.format_midroll_timestamp(0), "0:00")
-        self.assertEqual(studio_runtime.format_midroll_timestamp(45), "0:45")
-        self.assertEqual(studio_runtime.format_midroll_timestamp(125), "2:05")
-        self.assertEqual(studio_runtime.format_midroll_timestamp(3665), "1:01:05")
+        self.assertEqual(studio_runtime.format_midroll_timestamp(0), "00:00:00:00")
+        self.assertEqual(studio_runtime.format_midroll_timestamp(45), "00:00:45:00")
+        self.assertEqual(studio_runtime.format_midroll_timestamp(125), "00:02:05:00")
+        self.assertEqual(studio_runtime.format_midroll_timestamp(3665), "01:01:05:00")
 
 
 @unittest.skipUnless(shutil.which("node"), "node required to execute Studio bridge JS fixtures")
@@ -205,6 +232,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 {"tag": "DIV", "id": "auto-midrolls-radio", "text": "Automatic mid-rolls"},
                 {"tag": "BUTTON", "id": "manage-midrolls-button", "text": "Manage mid-rolls"},
                 {"tag": "INPUT", "id": "ad-break-timestamp-input"},
+                {"tag": "YTCP-CHECKBOX-LIT", "id": "auto-midrolls-checkbox"},
                 {"tag": "BUTTON", "id": "add-ad-break-button", "attrs": {"data-on-click": "record_midroll"}},
                 {"tag": "BUTTON", "id": "save-midrolls-button", "attrs": {"data-on-click": "close_midroll_editor"}},
                 {"tag": "YTCP-CHECKBOX-LIT", "id": "none-of-the-above"},
@@ -217,7 +245,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             ],
         }
         factory = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", dom))
-        rt = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory)
+        rt = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory, wizard_poll_interval=0, details_poll_interval=0)
 
         async def scenario():
             attached = await rt.attach({
@@ -268,9 +296,14 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     "branch_id": "manual_midroll_editor",
                 },
             )
-            self.assertEqual(sess.pages[0].midrolls_recorded, ["0:45", "2:05"])
+            self.assertEqual(sess.pages[0].midrolls_recorded, ["00:00:45:00", "00:02:05:00"])
 
-            # Ad suitability self-certification succeeds when controls exist.
+            # Clicking Submit alone does not confirm the questionnaire.
+            with self.assertRaisesRegex(RuntimeError, 'did not confirm "Safe for ads"'):
+                await rt.execute_action(tab_id, "UC_PROD_1", {"kind": "certify_ad_suitability_none"})
+            submit = next(node for node in page.dom_state["nodes"] if node["id"] == "submit-questionnaire-button")
+            page.dom_state["nodes"].remove(submit)
+            page.dom_state["nodes"].append({"tag": "DIV", "text": "Safe for ads"})
             await rt.execute_action(tab_id, "UC_PROD_1", {"kind": "certify_ad_suitability_none"})
 
             # Schedule configures real date/time/timezone inputs and inspect_state parses RFC 3339 (no data-spout!).
@@ -329,7 +362,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             ],
         }
         factory1 = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", dom_unrelated))
-        rt1 = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory1)
+        rt1 = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory1, wizard_poll_interval=0, details_poll_interval=0)
 
         async def scenario1():
             attached = await rt1.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_SCOPE"})
@@ -358,7 +391,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             ],
         }
         factory2 = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", dom_no_dialog_id))
-        rt2 = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory2)
+        rt2 = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory2, wizard_poll_interval=0, details_poll_interval=0)
 
         async def scenario2():
             attached = await rt2.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_SCOPE"})
@@ -476,16 +509,23 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
         self._run(scenario())
 
     def test_open_upload_wizard_waits_for_async_menu_and_file_picker_and_fails_closed(self) -> None:
-        """Verifies bounded async polling for menu + file picker, aria-disabled rejection, and fail-closed timeout."""
+        """Verifies bounded polling for the trigger, menu, and file picker, plus disabled trigger rejection."""
         # 1) Async delayed menu (appears on poll 2) + delayed upload dialog (appears 2 polls after menu click),
         #    with a hidden <input type="file"> inside a visible <ytcp-uploads-dialog> (real Studio CSS).
         class DelayedStudioPage(NodeBackedPage):
             def __init__(self, target_id: str, dom_state: dict[str, Any]) -> None:
                 super().__init__(target_id, dom_state)
+                self._trigger_probes = 0
                 self._polls_after_trigger = 0
                 self._polls_after_menu = 0
 
             async def evaluate(self, js: str, *args: Any) -> str:
+                if "waiting_for_trigger" in js:
+                    self._trigger_probes += 1
+                    if self._trigger_probes == 2:
+                        self.dom_state["nodes"][1]["children"].append(
+                            {"tag": "BUTTON", "attrs": {"aria-label": "Create"}, "text": "Create"}
+                        )
                 if "menuAlreadyClicked" in js:
                     clicked_menu = bool(args[0]) if args else False
                     if not clicked_menu:
@@ -528,8 +568,6 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 {"tag": "HEADER", "children": [
                     # Disabled decoy button MUST be skipped!
                     {"tag": "BUTTON", "attrs": {"aria-label": "Create", "aria-disabled": "true"}, "text": "Create"},
-                    # Enabled real button.
-                    {"tag": "BUTTON", "attrs": {"aria-label": "Create", "aria-disabled": "false"}, "text": "Create"},
                 ]},
             ],
         }
@@ -637,7 +675,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                                 ]},
                                 # Title and description contenteditable boxes with Chinese aria-labels.
                                 {"tag": "DIV", "id": "textbox", "attrs": {"contenteditable": "true", "role": "textbox", "aria-disabled": "false", "aria-label": "添加一个可描述你视频的标题（输入 @ 可提及某个频道）"}, "text": "test"},
-                                {"tag": "DIV", "id": "textbox", "attrs": {"contenteditable": "true", "role": "textbox", "aria-disabled": "false", "aria-label": "向观看者介绍你的视频（输入 @ 可提及频道）"}, "text": ""},
+                                {"tag": "DIV", "id": "textbox", "attrs": {"contenteditable": "true", "role": "textbox", "aria-disabled": "false", "aria-label": "向观看者介绍你的视频（输入 @ 可提及频道）"}, "text": "Default description", "innerText": "First line\nSecond line"},
                                 # Audience radios: BOTH initially unchecked (unset)!
                                 {"tag": "TP-YT-PAPER-RADIO-BUTTON", "attrs": {"name": "VIDEO_MADE_FOR_KIDS_MFK", "role": "radio", "aria-checked": "false"}},
                                 {"tag": "TP-YT-PAPER-RADIO-BUTTON", "attrs": {"name": "VIDEO_MADE_FOR_KIDS_NOT_MFK", "role": "radio", "aria-checked": "false"}},
@@ -719,8 +757,20 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             )
             self.assertEqual(obs_mfk["displayed_audience"], "made_for_kids")
 
-            # 5) Visible zh-Hans-CN post-submit share dialog confirms receipt with video ID.
             page = factory.created_sessions[0].pages[0]
+            await rt.execute_action(tab_id, "UCqBh95liOH35EUQNGeE6nQQ", {"kind": "fill_basic_details"})
+            fields = [node["innerText"] for node in page.dom_state["nodes"][0]["children"] if node["id"] == "textbox"]
+            self.assertEqual(fields, ["test 中文标题", "First line\nSecond line\n\n中文简介"])
+
+            with self.assertRaisesRegex(RuntimeError, "title exceeds"):
+                await rt.execute_action(
+                    tab_id, "UCqBh95liOH35EUQNGeE6nQQ",
+                    {"kind": "fill_basic_details", "title": "A" * 100, "description": "Do not append"},
+                )
+            fields = [node["innerText"] for node in page.dom_state["nodes"][0]["children"] if node["id"] == "textbox"]
+            self.assertEqual(fields, ["test 中文标题", "First line\nSecond line\n\n中文简介"])
+
+            # 5) Visible zh-Hans-CN post-submit share dialog confirms receipt with video ID.
             page.dom_state["nodes"].append({
                 "tag": "YTCP-VIDEO-SHARE-DIALOG",
                 "innerText": "视频已保存 你的视频已设为私享",
@@ -1087,10 +1137,12 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
         state = {
             "mon_dropdown_open": 0,
             "mon_done": False,
+            "midroll_ineligible": False,
             "midroll_modal_ticks": 0,
             "midrolls": [],
             "midroll_input": "",
             "midrolls_saved": False,
+            "automatic_slots": False,
             "ad_none_checked": False,
             "ad_submit_ticks": 0,
             "ad_submitted": False,
@@ -1136,15 +1188,14 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 ]
                 if state["step"] == "monetization":
                     children.append({
-                        "tag": "YTCP-VIDEO-MONETIZATION",
-                        "children": [
-                            {"tag": "DIV", "id": "trigger", "attrs": {"data-on-click": "open_mon_dd"}, "text": "Select"},
-                        ],
+                        "tag": "BUTTON",
+                        "attrs": {"aria-label": "Edit video monetization status", "data-on-click": "open_mon_dd"},
+                        "text": "Select",
                     })
-                    if state["mon_dropdown_open"] >= 2:
+                    if state["mon_dropdown_open"] >= 3:
                         children.extend([
-                            {"tag": "TP-YT-PAPER-RADIO-BUTTON", "attrs": {"name": "MONETIZATION_ON"}, "text": "On"},
-                            {"tag": "YTCP-BUTTON", "id": "save-button", "attrs": {"label": "Done", "data-on-click": "mon_done"}, "text": "Done"},
+                            {"tag": "TP-YT-PAPER-RADIO-BUTTON", "attrs": {"name": "ON", "role": "radio"}, "text": "On"},
+                            {"tag": "BUTTON", "attrs": {"aria-label": "Done", "data-on-click": "mon_done"}, "text": "Done"},
                         ])
                     if state["mon_done"]:
                         children.append({
@@ -1153,23 +1204,35 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                             "attrs": {"data-on-click": "open_midrolls"},
                             "text": "Manage mid-rolls",
                         })
+                    if state["midroll_ineligible"]:
+                        children.append({
+                            "tag": "DIV",
+                            "text": "Only videos longer than 8 minutes are eligible for mid-roll ads during video",
+                        })
                     if state["midroll_modal_ticks"] >= 2 and not state["midrolls_saved"]:
-                        children.extend(
-                            {"tag": "YTCP-AD-BREAK-ROW", "attrs": {"data-ad-break-timestamp": slot}}
-                            for slot in state["midrolls"]
-                        )
-                        children.extend([
-                            {"tag": "INPUT", "id": "ad-break-timestamp-input", "value": state["midroll_input"]},
-                            {"tag": "YTCP-BUTTON", "id": "add-ad-break-button", "attrs": {"data-on-click": "record_midroll"}, "text": "Add break"},
-                            {"tag": "YTCP-BUTTON", "id": "save-midrolls-button", "attrs": {"data-on-click": "save_midrolls"}, "text": "Continue"},
-                        ])
+                        children.append({
+                            "tag": "DIV", "attrs": {"role": "dialog", "aria-label": "Mid-roll ad slots"},
+                            "children": [
+                                *({"tag": "INPUT", "value": slot[3:]} for slot in state["midrolls"]),
+                                {"tag": "INPUT", "id": "timeline", "value": state["midroll_input"]},
+                                {"tag": "YTCP-CHECKBOX-LIT", "checked": state["automatic_slots"],
+                                 "attrs": {"role": "checkbox", "aria-label": "Automatic ad slots", "data-on-click": "enable_auto"}},
+                                {"tag": "BUTTON", "attrs": {"data-on-click": "record_midroll"}, "text": "Insert ad slot"},
+                                {"tag": "BUTTON", "attrs": {"data-on-click": "save_midrolls",
+                                 "aria-disabled": "false" if state["automatic_slots"] and len(state["midrolls"]) == 4 else "true"},
+                                 "text": "Continue"},
+                            ],
+                        })
                 elif state["step"] == "ad_suitability":
                     submit_attrs: dict[str, str] = {"data-on-click": "submit_ad"}
                     if state["ad_submit_ticks"] < 2:
                         submit_attrs["aria-disabled"] = "true"
                     children.extend([
-                        {"tag": "YTCP-CHECKBOX-LIT", "id": "none-of-the-above", "checked": state["ad_none_checked"], "attrs": {"data-on-click": "check_ad_none"}},
-                        {"tag": "YTCP-BUTTON", "id": "submit-questionnaire-button", "attrs": submit_attrs, "text": "提交评分"},
+                        {"tag": "DIV", "checked": state["ad_none_checked"], "attrs": {
+                            "role": "checkbox", "aria-label": "None of the above", "data-on-click": "check_ad_none",
+                        }},
+                        ({"tag": "DIV", "text": "Safe for ads"} if state["ad_submitted"] else
+                         {"tag": "BUTTON", "attrs": submit_attrs, "text": "Submit rating"}),
                     ])
                 elif state["step"] == "visibility":
                     children.append({
@@ -1197,6 +1260,8 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     if (this.attrs['data-on-click'] === 'mon_done') { global.__events.push('mon_done'); }
                     if (this.attrs['data-on-click'] === 'open_midrolls') { global.__events.push('open_midrolls'); }
                     if (this.attrs['data-on-click'] === 'save_midrolls') { global.__events.push('save_midrolls'); }
+                    if (this.attrs['data-on-click'] === 'enable_auto') { global.__events.push('enable_auto'); }
+                    if (this.attrs['data-on-click'] === 'record_midroll') { global.__events.push('record_semantic_midroll'); }
                     if (this.attrs['data-on-click'] === 'check_ad_none') { global.__events.push('check_ad_none'); }
                     if (this.attrs['data-on-click'] === 'submit_ad') { global.__events.push('submit_ad'); }
                     if (this.attrs['data-on-click'] === 'expand_sched') { global.__events.push('expand_sched'); }
@@ -1206,7 +1271,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     "const midrollsRecorded = []; global.__events = [];",
                 ).replace(
                     "midrollsRecorded,",
-                    "midrollsRecorded, events: global.__events, midrollInput: (document.querySelector('#ad-break-timestamp-input') || {}).value || '', schedDate: (document.querySelector('#datepicker-trigger input') || {}).value || '', schedTime: (document.querySelector('#time-of-day-trigger input') || {}).value || '', schedTz: (document.querySelector('#timezone-select-button') || {}).value || '',",
+                    "midrollsRecorded, events: global.__events, midrollInput: (document.querySelector('#timeline') || {}).value || '', schedDate: (document.querySelector('#datepicker-trigger input') || {}).value || '', schedTime: (document.querySelector('#time-of-day-trigger input') || {}).value || '', schedTz: (document.querySelector('#timezone-select-button') || {}).value || '',",
                 )
                 proc = subprocess.run(
                     ["node", "-e", runner],
@@ -1225,6 +1290,10 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                         state["midroll_modal_ticks"] = 1
                     elif ev == "save_midrolls":
                         state["midrolls_saved"] = True
+                    elif ev == "enable_auto":
+                        state["automatic_slots"] = True
+                    elif ev == "record_semantic_midroll":
+                        state["midrolls"].append(out["midrollInput"])
                     elif ev == "check_ad_none":
                         state["ad_none_checked"] = True
                     elif ev == "submit_ad":
@@ -1255,11 +1324,23 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             await rt.execute_action(
                 tab_id,
                 "UC_ASYNC_MON",
-                {"kind": "configure_monetization", "enable_ads": True, "ad_slots": [90, 305]},
+                {"kind": "configure_monetization", "enable_ads": True, "ad_slots": [0, 180, 360, 540]},
             )
             self.assertTrue(state["mon_done"])
             self.assertTrue(state["midrolls_saved"])
-            self.assertEqual(state["midrolls"], ["1:30", "5:05"])
+            self.assertTrue(state["automatic_slots"])
+            self.assertEqual(state["midrolls"], ["00:00:00:00", "00:03:00:00", "00:06:00:00", "00:09:00:00"])
+
+            state["midroll_ineligible"] = True
+            state["midroll_modal_ticks"] = 0
+            for slots in ([30, 60], []):
+                obs = await rt.execute_action(
+                    tab_id,
+                    "UC_ASYNC_MON",
+                    {"kind": "configure_monetization", "enable_ads": True, "ad_slots": slots},
+                )
+                self.assertTrue(obs["midrolls_skipped"])
+                self.assertEqual(state["midroll_modal_ticks"], 0)
 
             state["step"] = "ad_suitability"
             await rt.execute_action(tab_id, "UC_ASYNC_MON", {"kind": "certify_ad_suitability_none"})

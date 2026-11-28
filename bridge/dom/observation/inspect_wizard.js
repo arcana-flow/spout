@@ -160,6 +160,11 @@
             || activeBadge.textContent
         );
     }
+    if (wizardVisible && [...wizardRoot.querySelectorAll('h1, h2, h3, [role="heading"]')].some(
+        el => isVisible(el) && normalizeStep(el.textContent) === "ad_suitability"
+    )) {
+        wizardStep = "ad_suitability";
+    }
     if (!wizardStep && wizardVisible && wizardRoot.querySelector('ytcp-uploads-file-picker, input[type="file"][name="Filedata"]')) {
         wizardStep = "upload";
     }
@@ -213,7 +218,7 @@
         stepScope,
         '[test-id="MONETIZATION"], #step-badge-MONETIZATION, ytcp-video-monetization-edit-dialog, ytcp-video-monetization'
     );
-    const adSuitabilityRequired = hasVisibleMatch(
+    const adSuitabilityRequired = wizardStep === "ad_suitability" || hasVisibleMatch(
         stepScope,
         '[test-id="CONTENT_RATINGS"], #step-badge-CONTENT_RATINGS, ytcp-uploads-content-ratings'
     );

@@ -1,6 +1,6 @@
 use std::env;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::queue::CreationState;
 use crate::studio::bridge::StudioBridge;
@@ -15,6 +15,7 @@ use super::steps::{inspect_and_check_gate, observe_progress_and_draft};
 
 const PRE_SUBMIT_DRAFT_ID_MAX_POLLS: usize = 40;
 const DEFAULT_PRE_SUBMIT_DRAFT_POLL_MS: u64 = 250;
+const PRE_SUBMIT_DRAFT_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn pre_submit_draft_poll_interval() -> Duration {
     let ms = env::var("SPOUT_STUDIO_POLL_INTERVAL_MS")
@@ -61,8 +62,10 @@ pub(super) fn finish_upload(
         && state.wizard_step.is_some()
         && !state.receipt_confirmed
     {
-        let interval = pre_submit_draft_poll_interval();
-        for attempt in 0..PRE_SUBMIT_DRAFT_ID_MAX_POLLS {
+        let mut interval = pre_submit_draft_poll_interval();
+        let deadline = Instant::now() + PRE_SUBMIT_DRAFT_TIMEOUT;
+        let mut attempts = 0;
+        loop {
             if hooks.is_cancelled() {
                 let _ = bridge.detach_keep_alive();
                 return StudioOutcome::Cancelled {
@@ -70,9 +73,18 @@ pub(super) fn finish_upload(
                     checkpoint,
                 };
             }
-            if !interval.is_zero() {
-                thread::sleep(interval);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || (interval.is_zero() && attempts >= PRE_SUBMIT_DRAFT_ID_MAX_POLLS)
+            {
+                break;
             }
+            thread::sleep(interval.min(remaining));
+            if Instant::now() >= deadline {
+                break;
+            }
+            interval = (interval * 2).min(Duration::from_secs(5));
+            attempts += 1;
             state = match inspect_and_check_gate(
                 tab_id,
                 intent,
@@ -93,7 +105,6 @@ pub(super) fn finish_upload(
                 .is_some_and(is_valid_video_id)
                 || state.wizard_step.is_none()
                 || state.receipt_confirmed
-                || attempt + 1 >= PRE_SUBMIT_DRAFT_ID_MAX_POLLS
             {
                 break;
             }

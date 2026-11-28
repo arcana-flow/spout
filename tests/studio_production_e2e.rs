@@ -204,7 +204,7 @@ impl ProductionE2eHarness {
             .env("SPOUT_HOME", self.dir.path().join("state"))
             .env("SPOUT_STUDIO_BRIDGE_PYTHON", "python3")
             .env("SPOUT_STUDIO_BRIDGE_SCRIPT", &self.bridge_script)
-            .env("SPOUT_STUDIO_POLL_INTERVAL_MS", "5")
+            .env("SPOUT_STUDIO_POLL_INTERVAL_MS", "0")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONPATH", &self.py_stubs_dir)
             .env("SPOUT_E2E_STATE_FILE", &self.state_file)
@@ -434,7 +434,7 @@ fn production_e2e_monetized_scheduled_upload_with_decision_model_and_midrolls() 
     assert_eq!(st["thumbnail_files"].as_array().unwrap().len(), 1);
     assert_eq!(st["mon_done"], true);
     assert_eq!(st["branch_selected"], "manual_midroll_editor");
-    assert_eq!(st["midrolls_added"], json!(["1:30", "5:05"]));
+    assert_eq!(st["midrolls_added"], json!(["00:01:30:00", "00:05:05:00"]));
     assert_eq!(st["midrolls_saved"], true);
     assert_eq!(st["ad_none_checked"], true);
     assert_eq!(st["ad_submitted"], true);

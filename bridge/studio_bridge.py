@@ -24,7 +24,7 @@ def _err(code: str, message: str) -> None:
 
 
 async def main() -> None:
-    from studio_runtime import StudioBridgeRuntime
+    from studio_runtime import STUDIO_OPERATION_TIMEOUT, StudioBridgeRuntime
 
     runtime = StudioBridgeRuntime()
     loop = asyncio.get_running_loop()
@@ -40,18 +40,20 @@ async def main() -> None:
                 req = json.loads(line)
                 op = req.get("op")
                 if op == "attach":
-                    _ok(await runtime.attach(req))
+                    async with asyncio.timeout(STUDIO_OPERATION_TIMEOUT):
+                        _ok(await runtime.attach(req))
                 elif op == "inspect_state":
                     _ok(await runtime.inspect_state(str(req.get("tab_id") or "")))
                 elif op == "execute_action":
-                    _ok(
-                        await runtime.execute_action(
-                            str(req.get("tab_id") or ""),
-                            str(req.get("expected_channel_id") or ""),
-                            req.get("action") or {},
-                            req.get("expected_video_id"),
+                    async with asyncio.timeout(STUDIO_OPERATION_TIMEOUT):
+                        _ok(
+                            await runtime.execute_action(
+                                str(req.get("tab_id") or ""),
+                                str(req.get("expected_channel_id") or ""),
+                                req.get("action") or {},
+                                req.get("expected_video_id"),
+                            )
                         )
-                    )
                 elif op == "check_evidence":
                     _ok(await runtime.check_evidence(req))
                 elif op == "query_status":
@@ -61,6 +63,8 @@ async def main() -> None:
                     break
                 else:
                     _err("unsupported", f"unknown bridge op: {op}")
+            except TimeoutError:
+                _err("action_failed", f"Studio {op} timed out waiting for Chrome or the page")
             except ConnectionError as exc:
                 _err("disconnected", str(exc))
             except RuntimeError as exc:
@@ -77,5 +81,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout = sys.stderr
     asyncio.run(main())

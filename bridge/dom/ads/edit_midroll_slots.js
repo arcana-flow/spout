@@ -1,45 +1,75 @@
 (operation, timestamp) => {
 /* studio-wizard-helpers */
-                    const firstUsable = (selector) =>
-                        Array.from(document.querySelectorAll(selector)).find(el => isVisible(el) && !isDisabled(el));
-                    const input = firstUsable('#ad-break-timestamp-input, input[aria-label*="timestamp" i], input[placeholder*="0:00"]');
-                    const seconds = value => {
-                        const stamp = String(value || "").trim().match(/^\d{1,3}(?::\d{2}){1,2}(?:\.0+)?$/);
-                        if (!stamp) return null;
-                        return stamp[0].split(":").reduce((total, part) => total * 60 + Number(part), 0);
-                    };
-                    const slots = Array.from(document.querySelectorAll(
-                        'ytcp-ad-break-row, ytcp-video-ad-break, [data-ad-break-timestamp], [test-id="ad-break-row"]'
-                    )).filter(isVisible).map(row => seconds(
-                        row.getAttribute("data-ad-break-timestamp") ||
-                        row.querySelector('[test-id="ad-break-timestamp"], .ad-break-timestamp, input')?.value ||
-                        row.querySelector('[test-id="ad-break-timestamp"], .ad-break-timestamp')?.textContent ||
-                        row.textContent
-                    )).filter(slot => slot !== null);
-                    const automatic = Array.from(document.querySelectorAll(
-                        '#auto-midrolls-checkbox, [name="AUTO_MIDROLLS"]'
-                    )).find(isVisible);
-                    const add = firstUsable('#add-ad-break-button, [test-id="add-ad-break"]');
-                    if (operation === "inspect") {
-                        return JSON.stringify({ok: true, open: Boolean(input), slots, addEnabled: Boolean(add),
-                            automatic: Boolean(automatic && isCheckedRadio(automatic))});
-                    }
-                    if (!input) return JSON.stringify({ok: false, error: "mid-roll editor is not ready"});
-                    if (operation === "manual") {
-                        if (automatic && isCheckedRadio(automatic) && !isDisabled(automatic)) automatic.click();
-                    } else if (operation === "enter") {
-                        input.value = timestamp;
-                        input.dispatchEvent(new Event('input', {bubbles: true}));
-                        input.dispatchEvent(new Event('change', {bubbles: true}));
-                    } else if (operation === "add") {
-                        if (!add || seconds(input.value) !== seconds(timestamp)) {
-                            return JSON.stringify({ok: false, error: "Studio rejected the mid-roll timestamp"});
-                        }
-                        add.click();
-                    } else {
-                        const save = firstUsable('#save-midrolls-button, [test-id="save-midrolls"], #continue-button');
-                        if (!save) return JSON.stringify({ok: false, error: "missing enabled mid-roll editor Save button"});
-                        save.click();
-                    }
-                    return JSON.stringify({ok: true});
-                }
+    const dialog = midrollDialog();
+    const root = dialog || document;
+    const labelMatches = (el, labels) =>
+        [el.getAttribute("aria-label"), el.getAttribute("label"), el.textContent,
+            ...Array.from(el.labels || [], label => label.textContent)]
+            .some(label => labels.includes(norm(label)));
+    const button = (ids, labels) =>
+        [...root.querySelectorAll(ids)].find(isUsable)
+        || (dialog && [...dialog.querySelectorAll('button, [role="button"], ytcp-button')]
+            .find(el => isUsable(el) && labelMatches(el, labels)));
+    const fields = dialog ? [...dialog.querySelectorAll('input, [role="textbox"]')]
+        .filter(el => ["", "text", "tel"].includes(el.getAttribute("type") || "")
+            && typeof el.value === "string" && isVisible(el)) : [];
+    const lastField = fields.at(-1);
+    const input = (isUsable(lastField) && lastField) || [...root.querySelectorAll('#ad-break-timestamp-input, input[aria-label*="timestamp" i], input[placeholder*="0:00"]')]
+        .find(isUsable);
+    const seconds = value => {
+        const stamp = String(value || "").trim();
+        if (!/^\d{1,3}(?::\d{2}){1,3}$/.test(stamp)) return null;
+        const parts = stamp.split(":").map(Number);
+        // Studio shows MM:SS:FF or HH:MM:SS:FF. Requested slots are whole seconds.
+        const frame = parts.length >= 3 ? parts.pop() : 0;
+        return frame ? stamp : parts.reduce((total, part) => total * 60 + part, 0);
+    };
+    const rows = [...root.querySelectorAll('ytcp-ad-break-row, ytcp-video-ad-break, [data-ad-break-timestamp], [test-id="ad-break-row"]')]
+        .filter(isVisible);
+    const slots = (rows.length ? rows.map(row =>
+        row.getAttribute("data-ad-break-timestamp") ||
+        row.querySelector('[test-id="ad-break-timestamp"], .ad-break-timestamp, input')?.value ||
+        row.querySelector('[test-id="ad-break-timestamp"], .ad-break-timestamp')?.textContent ||
+        row.textContent
+    ) : fields.slice(0, -1).map(field => field.value)).map(seconds).filter(slot => slot !== null);
+
+    const automatic = (dialog && [...dialog.querySelectorAll('input[type="checkbox"], [role="checkbox"], ytcp-checkbox-lit')]
+        .find(el => isVisible(el) && labelMatches(el, ["automatic ad slots"])))
+        || [...root.querySelectorAll('#auto-midrolls-checkbox')].find(isVisible);
+    const autoEnabled = isCheckedRadio(automatic);
+    const add = button('#add-ad-break-button, [test-id="add-ad-break"]', ["insert ad slot"]);
+    const save = button('#save-midrolls-button, [test-id="save-midrolls"], #continue-button', ["continue"]);
+
+    if (operation === "inspect") {
+        return JSON.stringify({
+            ok: true, open: Boolean(dialog || input), ready: Boolean(input && automatic),
+            slots, automatic: autoEnabled, addEnabled: Boolean(add), saveEnabled: Boolean(save),
+            timecode: seconds(input?.value),
+        });
+    }
+    if (!input) return JSON.stringify({ok: false, error: "mid-roll timeline textbox is not ready"});
+    if (operation === "enable_automatic") {
+        if (!automatic || (!autoEnabled && !isUsable(automatic))) {
+            return JSON.stringify({ok: false, error: "Automatic ad slots checkbox is unavailable"});
+        }
+        if (!autoEnabled) automatic.click();
+    } else if (operation === "enter") {
+        input.focus?.();
+        input.value = timestamp;
+        input.dispatchEvent(new Event("input", {bubbles: true, composed: true}));
+        input.dispatchEvent(new Event("change", {bubbles: true}));
+    } else if (operation === "add") {
+        if (!add || seconds(input.value) !== seconds(timestamp)) {
+            return JSON.stringify({ok: false, error: "Studio rejected the mid-roll timecode"});
+        }
+        add.click();
+    } else if (operation === "save") {
+        if (!save || !autoEnabled) {
+            return JSON.stringify({ok: false, error: "Continue requires enabled Automatic ad slots"});
+        }
+        save.click();
+    } else {
+        return JSON.stringify({ok: false, error: "unknown mid-roll editor operation"});
+    }
+    return JSON.stringify({ok: true});
+}

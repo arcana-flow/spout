@@ -15,9 +15,9 @@
                 for (const el of root.querySelectorAll('#done-button')) {
                     if (isVisible(el)) { done = el; break; }
                 }
-                if (!done) return JSON.stringify({ok: false, error: 'missing submit button (#done-button)'});
+                if (!done) return JSON.stringify({ok: false, wait: true, error: 'missing submit button (#done-button)'});
                 if (isDisabled(done)) {
-                    return JSON.stringify({ok: false, error: 'submit button (#done-button) is disabled'});
+                    return JSON.stringify({ok: false, wait: true, error: 'submit button (#done-button) is disabled'});
                 }
                 done.click();
                 return JSON.stringify({ok: true});

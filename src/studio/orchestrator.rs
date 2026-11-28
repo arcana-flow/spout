@@ -676,10 +676,13 @@ pub fn run_studio_upload(
     }
 
     // 7) Step C: Monetization & Ad Suitability (only when channel has monetization enabled).
-    if checkpoint.phase.rank() < StudioPhase::Checks.rank() {
+    if checkpoint.phase.rank() < StudioPhase::Checks.rank()
+        || state.wizard_step.as_deref() == Some("ad_suitability")
+    {
         if checkpoint.phase.rank() < StudioPhase::AdSuitability.rank()
             && !checkpoint.monetization_applied
             && state.monetization_enabled
+            && state.wizard_step.as_deref() != Some("ad_suitability")
         {
             let selected_branch = if state.available_branches.len() > 1 {
                 match models.select_branch(
@@ -724,6 +727,7 @@ pub fn run_studio_upload(
                 }
             };
             checkpoint.monetization_applied = true;
+            checkpoint.midrolls_skipped = state.midrolls_skipped;
         }
 
         if checkpoint.phase.rank() < StudioPhase::AdSuitability.rank()
@@ -760,8 +764,9 @@ pub fn run_studio_upload(
             }
         }
 
-        if !checkpoint.ad_suitability_certified
-            && (state.monetization_enabled || state.ad_suitability_required)
+        if state.wizard_step.as_deref() == Some("ad_suitability")
+            || !checkpoint.ad_suitability_certified
+                && (state.monetization_enabled || state.ad_suitability_required)
         {
             state = match run_step(
                 "certify_ad_suitability_none",

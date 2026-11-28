@@ -420,6 +420,7 @@ fn map_studio_outcome<S: JobStore>(
                 "upload_percent": receipt.upload_percent,
                 "scheduled_publish_at": receipt.scheduled_publish_at,
                 "monetization_applied": receipt.monetization_applied,
+                "midrolls_skipped": checkpoint.midrolls_skipped,
                 "ad_suitability_certified": receipt.ad_suitability_certified,
                 "receipt": receipt,
                 "checkpoint": checkpoint,

@@ -549,8 +549,12 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
 
     let route = args.route();
     let snapshots = UploadSourceSnapshots::from_upload_args(&args)?;
-    let title = resolve_title(args.title, &snapshots.video.canonical_path)
-        .map_err(RuntimeError::InvalidInput)?;
+    let title = if route == UploadRoute::Studio && args.title.is_none() {
+        String::new()
+    } else {
+        resolve_title(args.title, &snapshots.video.canonical_path)
+            .map_err(RuntimeError::InvalidInput)?
+    };
     let description = args.description.unwrap_or_default();
 
     let (channel, publish_at, cdp_url, task_token, content_owner, api_client_cfg) = match route {

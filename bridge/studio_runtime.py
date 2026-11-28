@@ -40,6 +40,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 
+STUDIO_OPERATION_TIMEOUT = 600
 STUDIO_ORIGIN = "https://studio.youtube.com"
 ALLOWED_CDP_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{1,62}$")
@@ -82,9 +83,7 @@ def format_midroll_timestamp(seconds: int) -> str:
         raise ValueError(f"mid-roll timestamp must be non-negative: {seconds}")
     hours, rem = divmod(seconds, 3600)
     minutes, secs = divmod(rem, 60)
-    if hours > 0:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}:00"
 
 
 def format_utc_offset(offset_minutes: int) -> str:
@@ -229,9 +228,9 @@ class StudioBridgeRuntime:
         browser_session_cls: Any | None = None,
         *,
         wizard_poll_interval: float = 0.15,
-        wizard_max_polls: int = 25,
+        wizard_max_polls: int | None = None,
         details_poll_interval: float = 0.25,
-        details_max_polls: int = 40,
+        details_max_polls: int | None = None,
     ) -> None:
         self._browser_session_cls = browser_session_cls
         env_poll_ms = os.environ.get("SPOUT_STUDIO_POLL_INTERVAL_MS")
@@ -243,9 +242,10 @@ class StudioBridgeRuntime:
             except ValueError:
                 pass
         self._wizard_poll_interval = max(0.0, float(wizard_poll_interval))
-        self._wizard_max_polls = max(1, int(wizard_max_polls))
+        self._wizard_max_polls = max(1, wizard_max_polls or 25)
         self._details_poll_interval = max(0.0, float(details_poll_interval))
-        self._details_max_polls = max(1, int(details_max_polls))
+        self._details_max_polls = max(1, details_max_polls or 40)
+        self._use_poll_counts = wizard_max_polls is not None or details_max_polls is not None or self._wizard_poll_interval == 0
         self.session: Any = None
         self.cdp_url: str | None = None
         self.pages_by_id: dict[str, Any] = {}
@@ -289,12 +289,10 @@ class StudioBridgeRuntime:
         # without launching a browser process, and stop() keeps browser and tabs alive.
         session = BrowserSession(cdp_url=valid_url, keep_alive=True)
         try:
-            await asyncio.wait_for(session.start(), timeout=15.0)
-        except TimeoutError as exc:
+            await session.start()
+        except asyncio.CancelledError:
             await self._cleanup_failed_session(session)
-            raise ConnectionError(
-                f"CDP connect timed out after 15s for {valid_url}; Chrome may be waiting for user approval in its remote debugging prompt"
-            ) from exc
+            raise
         except Exception as exc:
             await self._cleanup_failed_session(session)
             msg = str(exc)
@@ -338,7 +336,7 @@ class StudioBridgeRuntime:
                 + r"""
                 const dialog = document.querySelector('ytcp-uploads-dialog');
                 const link = dialog?.querySelector('a#video-link, ytcp-uploads-video-link a[href], a[href*="youtu.be/"], a[href*="youtube.com/watch?v="]');
-                const id = dialog?.videoId || dialog?.video?.videoId
+                const id = dialog?.videoId || dialog?.video?.videoId || dialog?.video?.id
                     || link?.getAttribute('href')?.match(/(?:youtu\.be\/|[?&]v=)([A-Za-z0-9_-]+)/)?.[1];
                 if (!window.location.href.startsWith('https://studio.youtube.com/')
                     || !isWizardDialogVisible(dialog) || id !== expected) {
@@ -385,6 +383,24 @@ class StudioBridgeRuntime:
             "reused_tab": False,
         }
 
+    async def _poll(self, max_polls: int, interval: float):
+        """Yield immediately, then back off to at most five seconds between probes."""
+        deadline = asyncio.get_running_loop().time() + STUDIO_OPERATION_TIMEOUT
+        delay = max(interval, 0.001)
+        attempt = 0
+        while True:
+            yield attempt
+            attempt += 1
+            if self._use_poll_counts and attempt >= max_polls:
+                return
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(interval if self._use_poll_counts else delay, remaining))
+            if asyncio.get_running_loop().time() >= deadline:
+                return
+            delay = min(delay * 2, 5.0)
+
     async def _wait_for_new_tab_channel_or_gate(
         self, page: Any, tab_id: str, fallback_url: str
     ) -> str:
@@ -393,9 +409,8 @@ class StudioBridgeRuntime:
         (sign-in / verification) before Rust runs strict channel verification. Never weakens
         exact channel verification or invents a channel ID."""
         max_ready_polls = max(1, min(40, self._details_max_polls))
-        settled_empty_polls = 0
         last_url = ""
-        for attempt in range(max_ready_polls):
+        async for _ in self._poll(max_ready_polls, self._details_poll_interval):
             try:
                 cur_url = (await page.get_url()) or ""
                 if cur_url:
@@ -409,24 +424,11 @@ class StudioBridgeRuntime:
                     or obs.get("verification_required")
                 ):
                     return last_url or fallback_url
-                # If the page is already loaded on a non-blank URL (not mid-navigation), stop early
-                # after a few polls so broken/unauthenticated fixtures fail closed promptly.
-                is_blank_or_nav = (
-                    not last_url
-                    or last_url.startswith("about:")
-                    or last_url.startswith("chrome://")
-                )
-                if not is_blank_or_nav:
-                    settled_empty_polls += 1
-                    if settled_empty_polls >= 4:
-                        return last_url
             except ConnectionError:
                 raise
             except Exception:
                 # Transient mid-navigation evaluation error while new tab is loading.
                 pass
-            if attempt + 1 < max_ready_polls and self._details_poll_interval > 0:
-                await asyncio.sleep(self._details_poll_interval)
         return last_url or fallback_url
 
     async def inspect_state(self, tab_id: str) -> dict[str, Any]:
@@ -472,7 +474,7 @@ class StudioBridgeRuntime:
             await cdp_client.send.DOM.enable(session_id=session_id)
         node_id = 0
         max_file_polls = max(1, min(10, self._details_max_polls))
-        for attempt in range(max_file_polls):
+        async for _ in self._poll(max_file_polls, self._details_poll_interval):
             doc = await cdp_client.send.DOM.getDocument(
                 params={"depth": -1, "pierce": True}, session_id=session_id
             )
@@ -484,8 +486,6 @@ class StudioBridgeRuntime:
             node_id = node.get("nodeId", 0)
             if node_id:
                 break
-            if attempt + 1 < max_file_polls and self._details_poll_interval > 0:
-                await asyncio.sleep(self._details_poll_interval)
         if not node_id:
             raise RuntimeError(f"missing required file input selector: {selector}")
         await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
@@ -527,20 +527,25 @@ class StudioBridgeRuntime:
         if not res.get("ok"):
             raise RuntimeError(str(res.get("error") or "Studio DOM action failed"))
 
-    async def _open_upload_wizard(self, page: Any) -> None:
-        trigger_res = await self._eval_json(page, OPEN_UPLOAD_WIZARD_TRIGGER_JS)
-        if not trigger_res.get("ok"):
-            raise RuntimeError(
-                str(trigger_res.get("error") or "missing upload trigger in Studio header")
-            )
-        status = trigger_res.get("status")
+    async def _open_upload_wizard(
+        self, page: Any, tab_id: str, expected_channel_id: str, expected_video_id: str | None
+    ) -> None:
+        async for attempt in self._poll(self._wizard_max_polls, self._wizard_poll_interval):
+            if attempt > 0:
+                await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+            trigger_res = await self._eval_json(page, OPEN_UPLOAD_WIZARD_TRIGGER_JS)
+            if not trigger_res.get("ok"):
+                raise RuntimeError(str(trigger_res.get("error") or "Studio upload trigger failed"))
+            status = trigger_res.get("status")
+            if status != "waiting_for_trigger":
+                break
+        else:
+            raise RuntimeError("missing upload trigger in Studio header after waiting for it to appear")
         if status == "ready":
             return
         clicked_menu = status == "clicked_menu"
 
-        for _ in range(self._wizard_max_polls):
-            if self._wizard_poll_interval > 0:
-                await asyncio.sleep(self._wizard_poll_interval)
+        async for _ in self._poll(self._wizard_max_polls, self._wizard_poll_interval):
             poll = await self._eval_json(page, POLL_UPLOAD_WIZARD_JS, clicked_menu)
             if not poll.get("ok"):
                 raise RuntimeError(
@@ -563,7 +568,7 @@ class StudioBridgeRuntime:
     async def _wait_for_post_file_transition(self, page: Any) -> None:
         """Bounded wait after DOM.setFileInputFiles so Studio mounts Details + draft link."""
         seen_title_polls = 0
-        for attempt in range(self._details_max_polls):
+        async for _ in self._poll(self._details_max_polls, self._details_poll_interval):
             ready = await self._eval_json(page, POLL_POST_FILE_READY_JS)
             has_title = bool(ready.get("has_title"))
             has_draft = bool(ready.get("has_draft_id"))
@@ -577,8 +582,6 @@ class StudioBridgeRuntime:
                 seen_title_polls += 1
                 if seen_title_polls >= 6:
                     return
-            if attempt + 1 < self._details_max_polls and self._details_poll_interval > 0:
-                await asyncio.sleep(self._details_poll_interval)
 
     async def _wait_for_details_inputs(
         self, page: Any, *, need_desc: bool, expected_video_id: str | None
@@ -589,7 +592,7 @@ class StudioBridgeRuntime:
         switch back to the DETAILS stepper tab inside the same open draft dialog first.
         """
         switched_to_details = False
-        for attempt in range(self._details_max_polls):
+        async for _ in self._poll(self._details_max_polls, self._details_poll_interval):
             ready = await self._eval_json(page, POLL_POST_FILE_READY_JS)
             if ready.get("has_title") and (not need_desc or ready.get("has_desc")):
                 return
@@ -599,8 +602,6 @@ class StudioBridgeRuntime:
                     click_res = await self._eval_json(page, CLICK_DETAILS_STEP_JS, expected_video_id=expected_video_id)
                     if click_res.get("clicked"):
                         switched_to_details = True
-            if attempt + 1 < self._details_max_polls and self._details_poll_interval > 0:
-                await asyncio.sleep(self._details_poll_interval)
 
     async def _reopen_draft(self, page: Any, tab_id: str, video_id: str) -> None:
         res = await self._eval_json(page, REOPEN_DRAFT_JS, video_id)
@@ -608,14 +609,10 @@ class StudioBridgeRuntime:
             raise RuntimeError(str(res.get("error") or f"failed to reopen draft '{video_id}'"))
         if res.get("status") == "ready":
             return
-        for attempt in range(self._wizard_max_polls):
-            if self._wizard_poll_interval > 0:
-                await asyncio.sleep(self._wizard_poll_interval)
+        async for _ in self._poll(self._wizard_max_polls, self._wizard_poll_interval):
             obs = await self.inspect_state(tab_id)
             if obs.get("draft_video_id") == video_id:
                 return
-            if attempt + 1 >= self._wizard_max_polls:
-                break
         raise RuntimeError(
             f"reopened draft dialog for video '{video_id}' did not become visible"
         )
@@ -638,7 +635,7 @@ class StudioBridgeRuntime:
 
         kind = action.get("kind")
         if kind == "open_upload_wizard":
-            await self._open_upload_wizard(page)
+            await self._open_upload_wizard(page, tab_id, expected_channel_id, expected_video_id)
         elif kind == "reopen_draft":
             vid = str(action.get("video_id") or "").strip()
             if not VIDEO_ID_RE.match(vid):
@@ -657,7 +654,7 @@ class StudioBridgeRuntime:
             desc_val = str(action.get("description", ""))
             audience_val = action.get("audience")
             await self._wait_for_details_inputs(
-                page, need_desc=bool(desc_val), expected_video_id=expected_video_id
+                page, need_desc=bool(desc_val.strip()), expected_video_id=expected_video_id
             )
             await self._run_required_js(
                 page,
@@ -684,8 +681,10 @@ class StudioBridgeRuntime:
             mon_done = False
             opened_dropdown = False
             last_err = "missing monetization ON control"
-            for attempt in range(max_polls):
-                res = await self._eval_json(page, ADS_ENABLE_MONETIZATION_JS, expected_video_id=expected_video_id)
+            async for _ in self._poll(max_polls, self._details_poll_interval):
+                res = await self._eval_json(
+                    page, ADS_ENABLE_MONETIZATION_JS, opened_dropdown, expected_video_id=expected_video_id
+                )
                 if res.get("ok"):
                     if res.get("status") == "done":
                         mon_done = True
@@ -696,11 +695,7 @@ class StudioBridgeRuntime:
                     raise RuntimeError(str(res.get("error") or last_err))
                 else:
                     last_err = str(res.get("error") or last_err)
-                if attempt + 1 < max_polls and self._details_poll_interval > 0:
-                    await asyncio.sleep(self._details_poll_interval)
             if not mon_done:
-                if opened_dropdown:
-                    raise RuntimeError("monetization ON control did not appear after opening dropdown")
                 raise RuntimeError(last_err)
 
             # Optional predefined branch selection (when decision model chose one).
@@ -712,14 +707,14 @@ class StudioBridgeRuntime:
             if formatted_slots:
                 midroll_opened = False
                 last_err = "missing mid-roll editor trigger (#manage-midrolls-button)"
-                for attempt in range(max_polls):
+                async for _ in self._poll(max_polls, self._details_poll_interval):
                     res = await self._eval_json(page, ADS_OPEN_MIDROLL_EDITOR_JS, expected_video_id=expected_video_id)
+                    if res.get("status") == "ineligible":
+                        return {**await self.inspect_state(tab_id), "midrolls_skipped": True}
                     if res.get("ok"):
                         midroll_opened = True
                         break
                     last_err = str(res.get("error") or last_err)
-                    if attempt + 1 < max_polls and self._details_poll_interval > 0:
-                        await asyncio.sleep(self._details_poll_interval)
                 if not midroll_opened:
                     raise RuntimeError(last_err)
 
@@ -727,23 +722,23 @@ class StudioBridgeRuntime:
                 # invalid timestamp, and a retried step may already contain some of the slots.
 
                 async def wait_midroll_state(predicate, detail):
-                    for attempt in range(max_polls):
+                    async for _ in self._poll(max_polls, self._details_poll_interval):
                         state = await self._eval_json(page, ADS_EDIT_MIDROLL_SLOTS_JS, "inspect", "")
                         if predicate(state):
                             return state
-                        if attempt + 1 < max_polls:
-                            await asyncio.sleep(self._details_poll_interval)
                     raise RuntimeError(detail)
 
                 async def update_midroll(operation, timestamp=""):
                     await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
                     await self._run_required_js(page, ADS_EDIT_MIDROLL_SLOTS_JS, operation, timestamp, expected_video_id=expected_video_id)
 
-                await wait_midroll_state(lambda state: state["open"], "mid-roll editor did not open")
-                await update_midroll("manual")
+                await wait_midroll_state(
+                    lambda state: state["ready"], "mid-roll editor controls did not become ready"
+                )
+                await update_midroll("enable_automatic")
                 editor = await wait_midroll_state(
-                    lambda state: state["open"] and not state["automatic"],
-                    "Studio did not switch to manual ad breaks",
+                    lambda state: state["ready"] and state["automatic"],
+                    "Studio did not confirm Automatic ad slots is enabled",
                 )
                 expected_slots = {int(slot) for slot in ad_slots_raw}
                 if set(editor["slots"]) - expected_slots:
@@ -753,7 +748,7 @@ class StudioBridgeRuntime:
                     if slot not in editor["slots"]:
                         await update_midroll("enter", timestamp)
                         await wait_midroll_state(
-                            lambda state: state["addEnabled"],
+                            lambda state: state["addEnabled"] and state["timecode"] == slot,
                             f"Studio did not accept mid-roll timestamp {timestamp}",
                         )
                         await update_midroll("add", timestamp)
@@ -763,46 +758,54 @@ class StudioBridgeRuntime:
                         )
                 if sorted(editor["slots"]) != sorted(expected_slots):
                     raise RuntimeError("Studio mid-roll ad breaks do not match the upload request")
+                await wait_midroll_state(
+                    lambda state: state["automatic"] and state["saveEnabled"],
+                    "Studio did not enable Continue with Automatic ad slots checked",
+                )
                 await update_midroll("save")
                 await wait_midroll_state(lambda state: not state["open"], "Studio did not close the mid-roll editor after Save")
             else:
                 await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
                 await self._run_required_js(page, ADS_ENABLE_AUTOMATIC_MIDROLLS_JS, True, expected_video_id=expected_video_id)
-                for attempt in range(max_polls):
+                async for _ in self._poll(max_polls, self._details_poll_interval):
                     automatic = await self._eval_json(page, ADS_ENABLE_AUTOMATIC_MIDROLLS_JS, False)
+                    if automatic.get("status") == "ineligible":
+                        return {**await self.inspect_state(tab_id), "midrolls_skipped": True}
                     if automatic.get("enabled"):
                         break
-                    if attempt + 1 < max_polls:
-                        await asyncio.sleep(self._details_poll_interval)
                 else:
                     raise RuntimeError("Studio did not confirm automatic mid-roll ad breaks")
         elif kind == "certify_ad_suitability_none":
             max_polls = max(1, min(20, self._details_max_polls))
+            existing = await self._eval_json(page, ADS_SUBMIT_SUITABILITY_RATING_JS, "existing")
+            if existing.get("ok"):
+                return await self.inspect_state(tab_id)
             checked_none = False
             last_err = 'missing ad suitability "None of the above" control'
-            for attempt in range(max_polls):
+            async for _ in self._poll(max_polls, self._details_poll_interval):
                 res = await self._eval_json(page, ADS_SELECT_NO_SUITABILITY_ISSUES_JS, expected_video_id=expected_video_id)
                 if res.get("ok"):
                     checked_none = True
                     break
                 last_err = str(res.get("error") or last_err)
-                if attempt + 1 < max_polls and self._details_poll_interval > 0:
-                    await asyncio.sleep(self._details_poll_interval)
             if not checked_none:
                 raise RuntimeError(last_err)
 
             submitted_rating = False
             last_err = 'missing ad suitability "Submit rating" button'
-            for attempt in range(max_polls):
-                res = await self._eval_json(page, ADS_SUBMIT_SUITABILITY_RATING_JS, expected_video_id=expected_video_id)
+            async for _ in self._poll(max_polls, self._details_poll_interval):
+                res = await self._eval_json(page, ADS_SUBMIT_SUITABILITY_RATING_JS, "submit", expected_video_id=expected_video_id)
                 if res.get("ok"):
                     submitted_rating = True
                     break
                 last_err = str(res.get("error") or last_err)
-                if attempt + 1 < max_polls and self._details_poll_interval > 0:
-                    await asyncio.sleep(self._details_poll_interval)
             if not submitted_rating:
                 raise RuntimeError(last_err)
+            async for _ in self._poll(max_polls, self._details_poll_interval):
+                rating = await self._eval_json(page, ADS_SUBMIT_SUITABILITY_RATING_JS, "confirm")
+                if rating.get("ok"):
+                    return await self.inspect_state(tab_id)
+            raise RuntimeError('Studio did not confirm "Safe for ads" after submitting the rating')
         elif kind == "configure_visibility":
             vis = str(action.get("visibility", "")).upper()
             if vis not in ("PRIVATE", "UNLISTED", "PUBLIC"):
@@ -810,14 +813,12 @@ class StudioBridgeRuntime:
             max_polls = max(1, min(20, self._details_max_polls))
             clicked_vis = False
             last_err = f"missing visibility radio for {vis}"
-            for attempt in range(max_polls):
+            async for _ in self._poll(max_polls, self._details_poll_interval):
                 res = await self._eval_json(page, PUBLICATION_SELECT_VISIBILITY_JS, vis, expected_video_id=expected_video_id)
                 if res.get("ok"):
                     clicked_vis = True
                     break
                 last_err = str(res.get("error") or last_err)
-                if attempt + 1 < max_polls and self._details_poll_interval > 0:
-                    await asyncio.sleep(self._details_poll_interval)
             if not clicked_vis:
                 raise RuntimeError(last_err)
         elif kind == "configure_schedule":
@@ -828,27 +829,23 @@ class StudioBridgeRuntime:
 
             clicked_sched = False
             last_err = "missing Schedule radio button"
-            for attempt in range(max_polls):
+            async for _ in self._poll(max_polls, self._details_poll_interval):
                 res = await self._eval_json(page, PUBLICATION_OPEN_SCHEDULE_JS, expected_video_id=expected_video_id)
                 if res.get("ok"):
                     clicked_sched = True
                     break
                 last_err = str(res.get("error") or last_err)
-                if attempt + 1 < max_polls and self._details_poll_interval > 0:
-                    await asyncio.sleep(self._details_poll_interval)
             if not clicked_sched:
                 raise RuntimeError(last_err)
 
             filled_sched = False
             last_err = "missing schedule date/time inputs"
-            for attempt in range(max_polls):
+            async for _ in self._poll(max_polls, self._details_poll_interval):
                 res = await self._eval_json(page, PUBLICATION_FILL_SCHEDULE_JS, local_date, local_time, offset_str, expected_video_id=expected_video_id)
                 if res.get("ok"):
                     filled_sched = True
                     break
                 last_err = str(res.get("error") or last_err)
-                if attempt + 1 < max_polls and self._details_poll_interval > 0:
-                    await asyncio.sleep(self._details_poll_interval)
             if not filled_sched:
                 raise RuntimeError(last_err)
         elif kind == "select_branch":
@@ -864,7 +861,20 @@ class StudioBridgeRuntime:
         elif kind == "submit_save_or_schedule":
             prev_draft_id = before_action.get("draft_video_id")
             visibility = action.get("visibility")
-            await self._run_required_js(page, PUBLICATION_SUBMIT_JS, visibility, expected_video_id=expected_video_id)
+            last_error = "Studio submit button did not become ready"
+            async for attempt in self._poll(self._details_max_polls, self._details_poll_interval):
+                if attempt:
+                    current = await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+                    if current.get("displayed_schedule_rfc3339") != before_action.get("displayed_schedule_rfc3339"):
+                        raise RuntimeError("Studio schedule changed while waiting to submit")
+                submit = await self._eval_json(page, PUBLICATION_SUBMIT_JS, visibility, expected_video_id=expected_video_id)
+                if submit.get("ok"):
+                    break
+                last_error = str(submit.get("error") or last_error)
+                if not submit.get("wait"):
+                    raise RuntimeError(last_error)
+            else:
+                raise RuntimeError(last_error)
             # Bounded wait for EITHER:
             # 1) A visible post-submit confirmation dialog (ytcp-video-share-dialog OR
             #    ytcp-uploads-still-processing-dialog with server non-draft receipt), OR
@@ -872,13 +882,13 @@ class StudioBridgeRuntime:
             #    boundedly for the matching channel video row to transition from draft -> saved
             #    so orchestrator reconciliation sees the settled row without false pending_confirmation.
             max_receipt_polls = min(30, self._details_max_polls)
-            for attempt in range(max_receipt_polls):
+            async for _ in self._poll(max_receipt_polls, self._details_poll_interval):
                 obs_after = await self.inspect_state(tab_id)
                 if obs_after.get("receipt_confirmed"):
                     return obs_after
                 if prev_draft_id and not obs_after.get("draft_video_id") and obs_after.get("wizard_step") is None:
                     row_polls = max(1, min(12, self._details_max_polls))
-                    for r_attempt in range(row_polls):
+                    async for _ in self._poll(row_polls, self._details_poll_interval):
                         try:
                             list_data = await self._eval_json(page, INSPECT_CHANNEL_VIDEOS_JS)
                             rows = list_data.get("rows") or []
@@ -918,18 +928,14 @@ class StudioBridgeRuntime:
                             raise
                         except Exception:
                             break
-                        if r_attempt + 1 < row_polls and self._details_poll_interval > 0:
-                            await asyncio.sleep(self._details_poll_interval)
                     return obs_after
-                if attempt + 1 < max_receipt_polls and self._details_poll_interval > 0:
-                    await asyncio.sleep(self._details_poll_interval)
         elif kind == "advance_wizard_step":
             prev_obs = await self.inspect_state(tab_id)
             prev_step = prev_obs.get("wizard_step")
             max_next_polls = max(1, min(10, self._wizard_max_polls))
             clicked_next = False
             last_err = "missing Next button (#next-button)"
-            for attempt in range(max_next_polls):
+            async for _ in self._poll(max_next_polls, self._wizard_poll_interval):
                 res = await self._eval_json(page, WIZARD_ADVANCE_JS, expected_video_id=expected_video_id)
                 if res.get("ok"):
                     clicked_next = True
@@ -937,18 +943,14 @@ class StudioBridgeRuntime:
                 last_err = str(res.get("error") or last_err)
                 if not res.get("wait"):
                     raise RuntimeError(last_err)
-                if attempt + 1 < max_next_polls and self._wizard_poll_interval > 0:
-                    await asyncio.sleep(self._wizard_poll_interval)
             if not clicked_next:
                 raise RuntimeError(last_err)
             if prev_step is not None:
                 max_step_polls = min(20, self._wizard_max_polls)
-                for attempt in range(max_step_polls):
+                async for _ in self._poll(max_step_polls, self._wizard_poll_interval):
                     obs_after = await self.inspect_state(tab_id)
                     if obs_after.get("wizard_step") != prev_step:
                         return obs_after
-                    if attempt + 1 < max_step_polls and self._wizard_poll_interval > 0:
-                        await asyncio.sleep(self._wizard_poll_interval)
         elif kind == "dismiss_dialog":
             res = await self._eval_json(
                 page,

@@ -154,11 +154,11 @@ pub struct UploadArgs {
     #[arg(long, value_name = "NAME_OR_ID")]
     pub channel: Option<String>,
 
-    /// Video title.
+    /// Video title (appended to the existing title on the Studio route).
     #[arg(long)]
     pub title: Option<String>,
 
-    /// Video description.
+    /// Video description (appended to the existing description on the Studio route).
     #[arg(long)]
     pub description: Option<String>,
 

@@ -42,7 +42,7 @@
         }
     }
     if (!trigger) {
-        return JSON.stringify({ok: false, error: "missing upload trigger in Studio header (Create / #create-icon / #upload-icon)"});
+        return JSON.stringify({ok: true, status: "waiting_for_trigger"});
     }
     trigger.click();
     if (isFilePickerReady()) {

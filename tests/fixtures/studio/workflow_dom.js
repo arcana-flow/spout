@@ -10,6 +10,9 @@ class FakeEvent {
 global.Event = FakeEvent;
 
 class FakeElement {
+  get innerText() { return this.renderedText ?? this.textContent; }
+  set innerText(value) { this.renderedText = undefined; this.textContent = value; }
+
   constructor(spec) {
     this.tagName = (spec.tag || 'DIV').toUpperCase();
     this.id = spec.id || '';
@@ -17,7 +20,7 @@ class FakeElement {
     this.style = Object.assign({}, spec.style || {});
     this.classes = new Set(spec.classes || []);
     this.textContent = spec.text || '';
-    this.innerText = spec.innerText !== undefined ? spec.innerText : (spec.text || '');
+    this.renderedText = spec.innerText;
     this.value = spec.value !== undefined ? spec.value : '';
     this.checked = Boolean(spec.checked);
     this.disabled = Boolean(spec.disabled);
@@ -458,6 +461,7 @@ const buildNodes = () => {
             dlgChildren.push({ tag: 'YTCP-AD-BREAK-ROW', attrs: { 'data-ad-break-timestamp': slot } });
           }
           dlgChildren.push({ tag: 'INPUT', id: 'ad-break-timestamp-input', value: state.midroll_input || '' });
+          dlgChildren.push({ tag: 'YTCP-CHECKBOX-LIT', id: 'auto-midrolls-checkbox', checked: true });
           dlgChildren.push({ tag: 'YTCP-BUTTON', id: 'add-ad-break-button', attrs: { 'data-hook': 'add_midroll' }, text: 'Add break' });
           dlgChildren.push({ tag: 'YTCP-BUTTON', id: 'save-midrolls-button', attrs: { 'data-hook': 'save_midrolls' }, text: 'Continue' });
         }
@@ -477,11 +481,8 @@ const buildNodes = () => {
           attrs: { 'data-hook': 'check_ad_none' },
           text: 'None of the above'
         });
-        dlgChildren.push({
-          tag: 'YTCP-BUTTON',
-          id: 'submit-questionnaire-button',
-          attrs: submitAttrs,
-          text: 'Submit rating'
+        dlgChildren.push(state.ad_submitted ? { tag: 'DIV', text: 'Safe for ads' } : {
+          tag: 'BUTTON', attrs: submitAttrs, text: 'Submit rating'
         });
         dlgChildren.push({
           tag: 'YTCP-BUTTON',
