@@ -47,6 +47,7 @@ pub enum StudioAction {
     },
     SubmitSaveOrSchedule {
         visibility: Option<Visibility>,
+        schedule_utc: Option<String>,
     },
     SelectBranch {
         branch_id: String,
@@ -324,11 +325,25 @@ pub fn validate_action(
             }
             Ok(())
         }
-        StudioAction::SubmitSaveOrSchedule { visibility } => {
+        StudioAction::SubmitSaveOrSchedule {
+            visibility,
+            schedule_utc,
+        } => {
             let expected_visibility = intent.publish_at.is_none().then_some(intent.visibility);
             if *visibility != expected_visibility {
                 return Err(
                     "refused submit_save_or_schedule: visibility does not match upload intent"
+                        .to_string(),
+                );
+            }
+            if schedule_utc.as_deref()
+                != intent
+                    .publish_at
+                    .as_ref()
+                    .map(|plan| plan.utc_rfc3339.as_str())
+            {
+                return Err(
+                    "refused submit_save_or_schedule: schedule does not match upload intent"
                         .to_string(),
                 );
             }
@@ -542,6 +557,7 @@ mod tests {
         let mut state = good_state();
         let action = StudioAction::SubmitSaveOrSchedule {
             visibility: Some(Visibility::Private),
+            schedule_utc: None,
         };
         for visible in [None, Some(Visibility::Public), Some(Visibility::Private)] {
             state.displayed_visibility = visible;
@@ -556,40 +572,19 @@ mod tests {
     fn blocks_submit_when_schedule_instant_mismatches_or_creation_already_unconfirmed() {
         let intent = sample_intent(Some("2026-12-01T15:00:00+08:00"));
         let mut state = good_state();
+        let action = StudioAction::SubmitSaveOrSchedule {
+            visibility: None,
+            schedule_utc: Some("2026-12-01T07:00:00Z".to_string()),
+        };
         state.displayed_schedule_rfc3339 = Some("2026-12-01T08:00:00Z".to_string());
-        assert!(
-            validate_action(
-                &StudioAction::SubmitSaveOrSchedule { visibility: None },
-                &intent,
-                &state,
-                &CreationState::None,
-                &[],
-            )
-            .is_err()
-        );
+        assert!(validate_action(&action, &intent, &state, &CreationState::None, &[],).is_err());
 
         state.displayed_schedule_rfc3339 = Some("2026-12-01T07:00:00Z".to_string());
-        assert!(
-            validate_action(
-                &StudioAction::SubmitSaveOrSchedule { visibility: None },
-                &intent,
-                &state,
-                &CreationState::None,
-                &[],
-            )
-            .is_ok()
-        );
+        assert!(validate_action(&action, &intent, &state, &CreationState::None, &[],).is_ok());
 
         // Unconfirmed creation blocks re-submission to prevent duplicates.
         assert!(
-            validate_action(
-                &StudioAction::SubmitSaveOrSchedule { visibility: None },
-                &intent,
-                &state,
-                &CreationState::Unconfirmed,
-                &[],
-            )
-            .is_err()
+            validate_action(&action, &intent, &state, &CreationState::Unconfirmed, &[],).is_err()
         );
     }
 }

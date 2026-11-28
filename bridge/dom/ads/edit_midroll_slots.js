@@ -68,6 +68,10 @@
             return JSON.stringify({ok: false, error: "Continue requires enabled Automatic ad slots"});
         }
         save.click();
+    } else if (operation === "back") {
+        const back = button("#back-button", ["back"]);
+        if (!back) return JSON.stringify({ok: false, error: "missing mid-roll editor Back button"});
+        back.click();
     } else {
         return JSON.stringify({ok: false, error: "unknown mid-roll editor operation"});
     }

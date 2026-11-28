@@ -51,6 +51,10 @@ RFC3339_RE = re.compile(
 TZ_OFFSET_RE = re.compile(r"(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?", re.IGNORECASE)
 
 
+class StudioActionCancelled(Exception):
+    """The bridge stopped before starting another mutation."""
+
+
 def validate_local_cdp_url(raw: str) -> str:
     parsed = urlparse((raw or "").strip())
     if parsed.scheme not in ("http", "ws"):
@@ -247,6 +251,7 @@ class StudioBridgeRuntime:
         self._details_max_polls = max(1, details_max_polls or 40)
         self._use_poll_counts = wizard_max_polls is not None or details_max_polls is not None or self._wizard_poll_interval == 0
         self.session: Any = None
+        self.cancel_event: asyncio.Event | None = None
         self.cdp_url: str | None = None
         self.pages_by_id: dict[str, Any] = {}
 
@@ -328,6 +333,7 @@ class StudioBridgeRuntime:
     async def _eval_json(
         self, page: Any, js: str, *args: Any, expected_video_id: str | None = None
     ) -> dict[str, Any]:
+        self._check_cancelled()
         if expected_video_id is not None:
             # DOM actions and the identity check run together on the current page.
             js = (
@@ -353,6 +359,7 @@ class StudioBridgeRuntime:
         return parsed
 
     async def attach(self, req: dict[str, Any]) -> dict[str, Any]:
+        self._check_cancelled()
         cdp_url = str(req.get("cdp_url") or "")
         channel_id = str(req.get("channel_id") or "")
         existing_tab_id = req.get("tab_id")
@@ -373,6 +380,7 @@ class StudioBridgeRuntime:
                     "reused_tab": True,
                 }
 
+        self._check_cancelled()
         page = await session.new_page(studio_url)
         tab_id = self._page_target_id(page, len(self.pages_by_id) + 1)
         self.pages_by_id[tab_id] = page
@@ -383,12 +391,17 @@ class StudioBridgeRuntime:
             "reused_tab": False,
         }
 
+    def _check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise StudioActionCancelled("Studio action cancelled")
+
     async def _poll(self, max_polls: int, interval: float):
         """Yield immediately, then back off to at most five seconds between probes."""
         deadline = asyncio.get_running_loop().time() + STUDIO_OPERATION_TIMEOUT
         delay = max(interval, 0.001)
         attempt = 0
         while True:
+            self._check_cancelled()
             yield attempt
             attempt += 1
             if self._use_poll_counts and attempt >= max_polls:
@@ -396,7 +409,15 @@ class StudioBridgeRuntime:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 return
-            await asyncio.sleep(min(interval if self._use_poll_counts else delay, remaining))
+            sleep_for = min(interval if self._use_poll_counts else delay, remaining)
+            if self.cancel_event is None:
+                await asyncio.sleep(sleep_for)
+            else:
+                try:
+                    await asyncio.wait_for(self.cancel_event.wait(), sleep_for)
+                except TimeoutError:
+                    pass
+                self._check_cancelled()
             if asyncio.get_running_loop().time() >= deadline:
                 return
             delay = min(delay * 2, 5.0)
@@ -442,9 +463,9 @@ class StudioBridgeRuntime:
             parsed["url"] = url
 
         displayed_schedule = parse_studio_schedule_to_rfc3339(
-            parsed.pop("schedule_date", None),
-            parsed.pop("schedule_time", None),
-            parsed.pop("schedule_tz", None),
+            parsed.get("schedule_date"),
+            parsed.get("schedule_time"),
+            parsed.get("schedule_tz"),
         )
         parsed["displayed_schedule_rfc3339"] = displayed_schedule
         return parsed
@@ -489,6 +510,7 @@ class StudioBridgeRuntime:
         if not node_id:
             raise RuntimeError(f"missing required file input selector: {selector}")
         await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+        self._check_cancelled()
         await cdp_client.send.DOM.setFileInputFiles(
             params={"files": [file_path], "nodeId": node_id},
             session_id=session_id,
@@ -732,15 +754,32 @@ class StudioBridgeRuntime:
                     await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
                     await self._run_required_js(page, ADS_EDIT_MIDROLL_SLOTS_JS, operation, timestamp, expected_video_id=expected_video_id)
 
-                await wait_midroll_state(
+                initial_editor = await wait_midroll_state(
                     lambda state: state["ready"], "mid-roll editor controls did not become ready"
                 )
+                expected_slots = {int(slot) for slot in ad_slots_raw}
+                if (initial_editor["automatic"] and set(initial_editor["slots"]) == expected_slots
+                        and len(initial_editor["slots"]) == len(expected_slots) and not initial_editor["saveEnabled"]):
+                    # Back discards any unsaved edits. Verify the stored settings in a freshly opened editor.
+                    await update_midroll("back")
+                    await wait_midroll_state(lambda state: not state["open"], "mid-roll editor did not close")
+                    async for _ in self._poll(max_polls, self._details_poll_interval):
+                        await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+                        reopened = await self._eval_json(page, ADS_OPEN_MIDROLL_EDITOR_JS, expected_video_id=expected_video_id)
+                        if reopened.get("ok"):
+                            break
+                    else:
+                        raise RuntimeError("could not reopen mid-roll editor to verify saved settings")
+                    saved = await wait_midroll_state(lambda state: state["ready"], "reopened mid-roll editor did not load")
+                    if saved["automatic"] and set(saved["slots"]) == expected_slots and len(saved["slots"]) == len(expected_slots):
+                        await update_midroll("back")
+                        await wait_midroll_state(lambda state: not state["open"], "mid-roll editor did not close")
+                        return await self.inspect_state(tab_id)
                 await update_midroll("enable_automatic")
                 editor = await wait_midroll_state(
                     lambda state: state["ready"] and state["automatic"],
                     "Studio did not confirm Automatic ad slots is enabled",
                 )
-                expected_slots = {int(slot) for slot in ad_slots_raw}
                 if set(editor["slots"]) - expected_slots:
                     raise RuntimeError("Studio editor contains ad breaks outside the upload request")
                 for value, timestamp in zip(ad_slots_raw, formatted_slots):
@@ -756,7 +795,7 @@ class StudioBridgeRuntime:
                             lambda state: slot in state["slots"],
                             f"Studio did not confirm ad break at {timestamp}",
                         )
-                if sorted(editor["slots"]) != sorted(expected_slots):
+                if set(editor["slots"]) != expected_slots or len(editor["slots"]) != len(expected_slots):
                     raise RuntimeError("Studio mid-roll ad breaks do not match the upload request")
                 await wait_midroll_state(
                     lambda state: state["automatic"] and state["saveEnabled"],
@@ -765,10 +804,14 @@ class StudioBridgeRuntime:
                 await update_midroll("save")
                 await wait_midroll_state(lambda state: not state["open"], "Studio did not close the mid-roll editor after Save")
             else:
-                await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
-                await self._run_required_js(page, ADS_ENABLE_AUTOMATIC_MIDROLLS_JS, True, expected_video_id=expected_video_id)
+                clicked = False
                 async for _ in self._poll(max_polls, self._details_poll_interval):
-                    automatic = await self._eval_json(page, ADS_ENABLE_AUTOMATIC_MIDROLLS_JS, False)
+                    if not clicked:
+                        await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+                    automatic = await self._eval_json(
+                        page, ADS_ENABLE_AUTOMATIC_MIDROLLS_JS, not clicked, expected_video_id=expected_video_id
+                    )
+                    clicked = clicked or bool(automatic.get("clicked"))
                     if automatic.get("status") == "ineligible":
                         return {**await self.inspect_state(tab_id), "midrolls_skipped": True}
                     if automatic.get("enabled"):
@@ -861,14 +904,23 @@ class StudioBridgeRuntime:
         elif kind == "submit_save_or_schedule":
             prev_draft_id = before_action.get("draft_video_id")
             visibility = action.get("visibility")
+            schedule_utc = action.get("schedule_utc")
+            schedule = None
+            submit_js = PUBLICATION_SUBMIT_JS
+            if schedule_utc:
+                displayed = before_action.get("displayed_schedule_rfc3339")
+                if not displayed or datetime.fromisoformat(displayed) != datetime.fromisoformat(schedule_utc):
+                    raise RuntimeError("Studio schedule does not match the requested instant")
+                schedule = {key: before_action.get(key) for key in ("schedule_date", "schedule_time", "schedule_tz")}
+                submit_js = submit_js.replace("/* studio-schedule-observation */ null", INSPECT_STATE_JS)
             last_error = "Studio submit button did not become ready"
             async for attempt in self._poll(self._details_max_polls, self._details_poll_interval):
                 if attempt:
-                    current = await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
-                    if current.get("displayed_schedule_rfc3339") != before_action.get("displayed_schedule_rfc3339"):
-                        raise RuntimeError("Studio schedule changed while waiting to submit")
-                submit = await self._eval_json(page, PUBLICATION_SUBMIT_JS, visibility, expected_video_id=expected_video_id)
+                    await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+                submit = await self._eval_json(page, submit_js, visibility, schedule, expected_video_id=expected_video_id)
                 if submit.get("ok"):
+                    # The click may have reached YouTube. Finish checking the receipt even if cancelled.
+                    self.cancel_event = None
                     break
                 last_error = str(submit.get("error") or last_error)
                 if not submit.get("wait"):
@@ -959,11 +1011,13 @@ class StudioBridgeRuntime:
             if not res.get("ok"):
                 raise RuntimeError(str(res.get("error") or "no open dialog to dismiss"))
             if not res.get("used_button"):
+                self._check_cancelled()
                 await page.press("Escape")
         elif kind == "navigate_studio":
             target_url = str(action.get("url") or "")
             if not validate_studio_url(target_url, expected_channel_id):
                 raise ValueError(f"refused non-Studio or cross-channel URL: {target_url}")
+            self._check_cancelled()
             await page.goto(target_url)
         elif kind == "retry_current_step":
             pass

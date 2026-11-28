@@ -71,6 +71,7 @@ pub(super) fn run_step(
                 &intent.channel_id,
                 checkpoint.draft_video_id.as_deref(),
                 &branch_action,
+                &mut || hooks.is_cancelled(),
             )
             .map_err(|err| Box::new(map_bridge_step_error(err, step_name, checkpoint, hooks)))?;
         observe_progress_and_draft(&state, intent, checkpoint, hooks);
@@ -98,12 +99,14 @@ pub(super) fn run_step(
             &intent.channel_id,
             checkpoint.draft_video_id.as_deref(),
             &action,
+            &mut || hooks.is_cancelled(),
         ) {
             Ok(next_state) => {
                 observe_progress_and_draft(&next_state, intent, checkpoint, hooks);
                 check_gate_observation(&next_state, intent, checkpoint, hooks)?;
                 return Ok(next_state);
             }
+            Err(BridgeError::Cancelled) => return Err(Box::new(cancelled_outcome(checkpoint))),
             Err(BridgeError::Disconnected(detail)) => {
                 return Err(Box::new(pause_job(
                     checkpoint,
@@ -203,6 +206,7 @@ pub(super) fn run_step(
                                     .as_deref()
                                     .filter(|_| !modal_or_navigation),
                                 &recovery_studio_action,
+                                &mut || hooks.is_cancelled(),
                             )
                             .map_err(|b_err| {
                                 Box::new(map_bridge_step_error(b_err, step_name, checkpoint, hooks))
@@ -385,6 +389,7 @@ pub(super) fn map_bridge_step_error(
     hooks: &mut dyn StudioHooks,
 ) -> StudioOutcome {
     match err {
+        BridgeError::Cancelled => cancelled_outcome(checkpoint),
         BridgeError::Disconnected(detail) => pause_job(
             checkpoint,
             PauseReason::BrowserDisconnected {
@@ -397,5 +402,12 @@ pub(super) fn map_bridge_step_error(
             checkpoint: checkpoint.clone(),
             error: format!("Studio step '{step_name}' failed: {other}"),
         },
+    }
+}
+
+pub(super) fn cancelled_outcome(checkpoint: &StudioCheckpoint) -> StudioOutcome {
+    StudioOutcome::Cancelled {
+        checkpoint: checkpoint.clone(),
+        video_id: checkpoint.draft_video_id.clone(),
     }
 }

@@ -22,6 +22,7 @@ const STDERR_TAIL_MAX_BYTES: usize = 4096;
 /// Structured bridge error distinguishing browser disconnects from action/protocol errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeError {
+    Cancelled,
     Disconnected(String),
     ActionFailed(String),
     Protocol(String),
@@ -31,6 +32,7 @@ pub enum BridgeError {
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Cancelled => write!(f, "Studio action cancelled"),
             Self::Disconnected(msg) => write!(f, "browser disconnected: {msg}"),
             Self::ActionFailed(msg) => write!(f, "studio action failed: {msg}"),
             Self::Protocol(msg) => write!(f, "studio bridge protocol error: {msg}"),
@@ -58,6 +60,7 @@ pub trait StudioBridge {
         cdp_url: &str,
         channel_id: &str,
         existing_tab_id: Option<&str>,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<AttachResult, BridgeError>;
 
     fn inspect_state(&mut self, tab_id: &str) -> Result<PageObservation, BridgeError>;
@@ -68,6 +71,7 @@ pub trait StudioBridge {
         expected_channel_id: &str,
         expected_video_id: Option<&str>,
         action: &StudioAction,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PageObservation, BridgeError>;
 
     #[allow(clippy::too_many_arguments)]
@@ -331,24 +335,23 @@ impl ProcessStudioBridge {
 
     fn call(&mut self, request: &Value) -> Result<Value, BridgeError> {
         let timeout = env_duration_ms("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", DEFAULT_BRIDGE_TIMEOUT);
-        self.call_with_timeout(request, timeout)
-    }
-
-    fn call_attach(&mut self, request: &Value) -> Result<Value, BridgeError> {
-        let timeout = env_duration_ms("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", DEFAULT_BRIDGE_TIMEOUT);
-        self.call_with_timeout(request, timeout)
+        self.call_with_timeout(request, timeout, &mut || false)
     }
 
     fn call_readonly(&mut self, request: &Value) -> Result<Value, BridgeError> {
         let timeout = env_duration_ms("SPOUT_STUDIO_READONLY_TIMEOUT_MS", DEFAULT_READONLY_TIMEOUT);
-        self.call_with_timeout(request, timeout)
+        self.call_with_timeout(request, timeout, &mut || false)
     }
 
     fn call_with_timeout(
         &mut self,
         request: &Value,
         timeout: Duration,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Value, BridgeError> {
+        if cancelled() {
+            return Err(BridgeError::Cancelled);
+        }
         let op = request
             .get("op")
             .and_then(Value::as_str)
@@ -364,7 +367,30 @@ impl ProcessStudioBridge {
             )));
         }
 
-        let line = match self.stdout_rx.recv_timeout(timeout) {
+        let deadline = Instant::now() + timeout;
+        let mut cancel_sent = false;
+        let response = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self
+                .stdout_rx
+                .recv_timeout(remaining.min(Duration::from_millis(100)))
+            {
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {
+                    if !cancel_sent && cancelled() {
+                        if let Err(err) = writeln!(stdin, "{}", json!({"op": "cancel_action"}))
+                            .and_then(|()| stdin.flush())
+                        {
+                            return Err(BridgeError::Disconnected(format!(
+                                "bridge cancel write failed: {err}"
+                            )));
+                        }
+                        cancel_sent = true;
+                    }
+                }
+                response => break response,
+            }
+        };
+        let line = match response {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
                 let status_note = self
@@ -424,6 +450,7 @@ impl ProcessStudioBridge {
             300,
         );
         match resp.code.as_deref() {
+            Some("cancelled") => Err(BridgeError::Cancelled),
             Some("disconnected") | Some("cdp_disconnected") => Err(BridgeError::Disconnected(msg)),
             Some("action_failed") => Err(BridgeError::ActionFailed(msg)),
             Some("launch_failed") => Err(BridgeError::LaunchFailed(msg)),
@@ -438,14 +465,20 @@ impl StudioBridge for ProcessStudioBridge {
         cdp_url: &str,
         channel_id: &str,
         existing_tab_id: Option<&str>,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<AttachResult, BridgeError> {
-        let data = self.call_attach(&json!({
-            "op": "attach",
-            "cdp_url": cdp_url,
-            "channel_id": channel_id,
-            "tab_id": existing_tab_id,
-            "keep_alive": true,
-        }))?;
+        let timeout = env_duration_ms("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", DEFAULT_BRIDGE_TIMEOUT);
+        let data = self.call_with_timeout(
+            &json!({
+                "op": "attach",
+                "cdp_url": cdp_url,
+                "channel_id": channel_id,
+                "tab_id": existing_tab_id,
+                "keep_alive": true,
+            }),
+            timeout,
+            cancelled,
+        )?;
         let res: AttachResult = serde_json::from_value(data)
             .map_err(|e| BridgeError::Protocol(format!("invalid attach response: {e}")))?;
         if !is_valid_tab_id(&res.tab_id) {
@@ -472,14 +505,20 @@ impl StudioBridge for ProcessStudioBridge {
         expected_channel_id: &str,
         expected_video_id: Option<&str>,
         action: &StudioAction,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PageObservation, BridgeError> {
-        let data = self.call(&json!({
-            "op": "execute_action",
-            "tab_id": tab_id,
-            "expected_channel_id": expected_channel_id,
-            "expected_video_id": expected_video_id,
-            "action": action,
-        }))?;
+        let timeout = env_duration_ms("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", DEFAULT_BRIDGE_TIMEOUT);
+        let data = self.call_with_timeout(
+            &json!({
+                "op": "execute_action",
+                "tab_id": tab_id,
+                "expected_channel_id": expected_channel_id,
+                "expected_video_id": expected_video_id,
+                "action": action,
+            }),
+            timeout,
+            cancelled,
+        )?;
         serde_json::from_value(data)
             .map_err(|e| BridgeError::Protocol(format!("invalid execute_action response: {e}")))
     }
@@ -538,6 +577,7 @@ impl StudioBridge for ProcessStudioBridge {
                 "keep_alive": true,
             }),
             DETACH_TIMEOUT,
+            &mut || false,
         );
         drop(self.stdin.take());
         self.wait_bounded(Duration::from_secs(2));
@@ -563,6 +603,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sends_cancel_while_waiting_for_action_response() {
+        let cfg = StudioBridgeConfig {
+            program: env::var_os("SPOUT_STUDIO_PYTHON")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" })),
+            args: vec![
+                "-u".to_string(),
+                "-c".to_string(),
+                "import json, sys; assert json.loads(sys.stdin.readline())['op'] == 'execute_action'; assert json.loads(sys.stdin.readline())['op'] == 'cancel_action'; print(json.dumps({'ok': False, 'code': 'cancelled'}))".to_string(),
+            ],
+        };
+        let mut bridge = cfg.spawn().expect("spawn cancellable bridge stub");
+        let mut polls = 0;
+        let result = bridge.call_with_timeout(
+            &json!({"op": "execute_action"}),
+            Duration::from_secs(3),
+            &mut || {
+                polls += 1;
+                polls > 1
+            },
+        );
+        assert_eq!(result, Err(BridgeError::Cancelled));
+    }
+
+    #[test]
     fn readonly_call_times_out_and_reaps_hung_bridge_with_stderr_context() {
         let cfg = StudioBridgeConfig {
             program: PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
@@ -575,7 +640,11 @@ mod tests {
         let mut bridge = cfg.spawn().expect("spawn hung python stub");
         let start = Instant::now();
         let err = bridge
-            .call_with_timeout(&json!({"op": "check_evidence"}), Duration::from_millis(200))
+            .call_with_timeout(
+                &json!({"op": "check_evidence"}),
+                Duration::from_millis(200),
+                &mut || false,
+            )
             .expect_err("hung bridge must time out");
         assert!(
             start.elapsed() < Duration::from_secs(3),

@@ -24,21 +24,44 @@ def _err(code: str, message: str) -> None:
 
 
 async def main() -> None:
-    from studio_runtime import STUDIO_OPERATION_TIMEOUT, StudioBridgeRuntime
+    from studio_runtime import STUDIO_OPERATION_TIMEOUT, StudioActionCancelled, StudioBridgeRuntime
 
     runtime = StudioBridgeRuntime()
-    loop = asyncio.get_running_loop()
-    try:
-        while True:
-            raw_line = await loop.run_in_executor(None, sys.stdin.readline)
-            if not raw_line:
-                break
-            line = raw_line.strip()
-            if not line:
+    requests = asyncio.Queue()
+
+    async def read_requests() -> None:
+        active = None
+        while line := await asyncio.to_thread(sys.stdin.readline):
+            if not line.strip():
                 continue
             try:
                 req = json.loads(line)
                 op = req.get("op")
+            except (ValueError, AttributeError) as exc:
+                await requests.put((exc, None))
+                continue
+            if op == "cancel_action":
+                if active is not None:
+                    active.set()
+                continue
+            active = asyncio.Event() if op in ("attach", "execute_action") else None
+            await requests.put((req, active))
+            if op == "detach":
+                return
+        await requests.put((None, None))
+
+    reader = asyncio.create_task(read_requests())
+    try:
+        while True:
+            req, cancel_event = await requests.get()
+            if req is None:
+                break
+            if isinstance(req, Exception):
+                _err("action_failed", str(req))
+                continue
+            op = req.get("op")
+            runtime.cancel_event = cancel_event
+            try:
                 if op == "attach":
                     async with asyncio.timeout(STUDIO_OPERATION_TIMEOUT):
                         _ok(await runtime.attach(req))
@@ -63,6 +86,8 @@ async def main() -> None:
                     break
                 else:
                     _err("unsupported", f"unknown bridge op: {op}")
+            except StudioActionCancelled as exc:
+                _err("cancelled", str(exc))
             except TimeoutError:
                 _err("action_failed", f"Studio {op} timed out waiting for Chrome or the page")
             except ConnectionError as exc:
@@ -73,7 +98,10 @@ async def main() -> None:
                 _err(code, msg)
             except Exception as exc:
                 _err("action_failed", str(exc))
+            finally:
+                runtime.cancel_event = None
     finally:
+        await reader
         try:
             await runtime.detach()
         except Exception:

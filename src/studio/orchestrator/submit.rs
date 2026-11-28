@@ -3,7 +3,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::queue::CreationState;
-use crate::studio::bridge::StudioBridge;
+use crate::studio::bridge::{BridgeError, StudioBridge};
 use crate::studio::validator::{StudioAction, is_valid_video_id, validate_action};
 use crate::studio::{
     StudioBlockedInfo, StudioCheckpoint, StudioHooks, StudioIntent, StudioOutcome, StudioPhase,
@@ -125,6 +125,10 @@ pub(super) fn finish_upload(
 
     let submit = StudioAction::SubmitSaveOrSchedule {
         visibility: intent.publish_at.is_none().then_some(intent.visibility),
+        schedule_utc: intent
+            .publish_at
+            .as_ref()
+            .map(|plan| plan.utc_rfc3339.clone()),
     };
     let allowed_branch_ids: Vec<String> = state
         .available_branches
@@ -139,6 +143,7 @@ pub(super) fn finish_upload(
         };
     }
 
+    let prior_phase = checkpoint.phase;
     checkpoint.phase = StudioPhase::SubmissionUnconfirmed;
     if let Err(err) = hooks.mark_unconfirmed(&checkpoint) {
         let _ = bridge.detach_keep_alive();
@@ -153,6 +158,7 @@ pub(super) fn finish_upload(
         &intent.channel_id,
         checkpoint.draft_video_id.as_deref(),
         &submit,
+        &mut || hooks.is_cancelled(),
     ) {
         Ok(obs) => {
             observe_progress_and_draft(&obs, intent, &mut checkpoint, hooks);
@@ -255,6 +261,11 @@ pub(super) fn finish_upload(
             };
             let _ = bridge.detach_keep_alive();
             outcome
+        }
+        Err(BridgeError::Cancelled) => {
+            checkpoint.phase = prior_phase;
+            let _ = bridge.detach_keep_alive();
+            super::steps::cancelled_outcome(&checkpoint)
         }
         Err(err) => {
             let reason = format!("submission receipt lost ({err})");

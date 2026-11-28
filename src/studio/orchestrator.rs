@@ -20,7 +20,7 @@ mod submit;
 use recovery::{ReconcileDecision, reconcile_known_video, reconcile_unconfirmed};
 pub use recovery::{check_unconfirmed_evidence, query_studio_live_status};
 use steps::{
-    check_gate_observation, inspect_and_check_gate, map_bridge_step_error,
+    cancelled_outcome, check_gate_observation, inspect_and_check_gate, map_bridge_step_error,
     observe_progress_and_draft, pause_job, run_step,
 };
 /// Runs a YouTube Studio upload attempt using deterministic workflow rules,
@@ -55,8 +55,13 @@ pub fn run_studio_upload(
         &intent.cdp_url,
         &intent.channel_id,
         checkpoint.tab_id.as_deref(),
+        &mut || hooks.is_cancelled(),
     ) {
         Ok(res) => res,
+        Err(BridgeError::Cancelled) => {
+            let _ = bridge.detach_keep_alive();
+            return cancelled_outcome(&checkpoint);
+        }
         Err(BridgeError::Disconnected(detail)) => {
             if checkpoint.phase == StudioPhase::SubmissionUnconfirmed
                 || (creation.is_unconfirmed()
@@ -176,7 +181,17 @@ pub fn run_studio_upload(
                     video_id: known_id.clone(),
                 };
                 if validate_action(&reopen_action, intent, &obs, &creation, &[]).is_ok() {
-                    match bridge.execute_action(&tab_id, &intent.channel_id, None, &reopen_action) {
+                    match bridge.execute_action(
+                        &tab_id,
+                        &intent.channel_id,
+                        None,
+                        &reopen_action,
+                        &mut || hooks.is_cancelled(),
+                    ) {
+                        Err(BridgeError::Cancelled) => {
+                            let _ = bridge.detach_keep_alive();
+                            return cancelled_outcome(&checkpoint);
+                        }
                         Ok(reopened) => {
                             observe_progress_and_draft(&reopened, intent, &mut checkpoint, hooks);
                             if let Err(outcome) =
@@ -317,7 +332,12 @@ pub fn run_studio_upload(
                             &intent.channel_id,
                             None,
                             &reopen_action,
+                            &mut || hooks.is_cancelled(),
                         ) {
+                            Err(BridgeError::Cancelled) => {
+                                let _ = bridge.detach_keep_alive();
+                                return cancelled_outcome(&checkpoint);
+                            }
                             Ok(reopened) => {
                                 observe_progress_and_draft(
                                     &reopened,
@@ -448,7 +468,17 @@ pub fn run_studio_upload(
                 video_id: bound_id.clone(),
             };
             if validate_action(&reopen_action, intent, &state, &creation, &[]).is_ok() {
-                match bridge.execute_action(&tab_id, &intent.channel_id, None, &reopen_action) {
+                match bridge.execute_action(
+                    &tab_id,
+                    &intent.channel_id,
+                    None,
+                    &reopen_action,
+                    &mut || hooks.is_cancelled(),
+                ) {
+                    Err(BridgeError::Cancelled) => {
+                        let _ = bridge.detach_keep_alive();
+                        return cancelled_outcome(&checkpoint);
+                    }
                     Ok(reopened) => {
                         observe_progress_and_draft(&reopened, intent, &mut checkpoint, hooks);
                         if let Err(out) =
@@ -557,7 +587,13 @@ pub fn run_studio_upload(
         }
         creation = CreationState::Unconfirmed;
 
-        state = match bridge.execute_action(&tab_id, &intent.channel_id, None, &select_action) {
+        state = match bridge.execute_action(
+            &tab_id,
+            &intent.channel_id,
+            None,
+            &select_action,
+            &mut || hooks.is_cancelled(),
+        ) {
             Ok(next_state) => {
                 observe_progress_and_draft(&next_state, intent, &mut checkpoint, hooks);
                 if let Err(outcome) =
@@ -728,6 +764,13 @@ pub fn run_studio_upload(
             };
             checkpoint.monetization_applied = true;
             checkpoint.midrolls_skipped = state.midrolls_skipped;
+            if let Err(err) = hooks.save_checkpoint(&checkpoint) {
+                let _ = bridge.detach_keep_alive();
+                return StudioOutcome::Failed {
+                    checkpoint,
+                    error: format!("failed to save monetization checkpoint: {err}"),
+                };
+            }
         }
 
         if checkpoint.phase.rank() < StudioPhase::AdSuitability.rank()

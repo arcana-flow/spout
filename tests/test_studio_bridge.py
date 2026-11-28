@@ -27,6 +27,15 @@ import studio_runtime  # noqa: E402
 
 
 class StudioPollingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_wakes_active_poll(self) -> None:
+        runtime = studio_runtime.StudioBridgeRuntime()
+        runtime.cancel_event = asyncio.Event()
+        polls = runtime._poll(25, 5)
+        self.assertEqual(await anext(polls), 0)
+        asyncio.get_running_loop().call_soon(runtime.cancel_event.set)
+        with self.assertRaises(studio_runtime.StudioActionCancelled):
+            await asyncio.wait_for(anext(polls), 1)
+
     async def test_production_poll_backs_off_until_deadline(self) -> None:
         runtime = studio_runtime.StudioBridgeRuntime()
         elapsed = 0.0
@@ -244,7 +253,21 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 {"tag": "BUTTON", "id": "done-button", "attrs": {"data-on-click": "confirm_receipt"}},
             ],
         }
-        factory = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", dom))
+        class ScheduleDriftPage(NodeBackedPage):
+            change_schedule_on_submit = False
+            cancel_after_submit = False
+
+            async def evaluate(self, js: str, *args: Any) -> str:
+                submitting = "Studio schedule changed before submission" in js
+                if submitting and self.change_schedule_on_submit:
+                    time_input = next(node for node in self.dom_state["nodes"] if node["id"] == "time-of-day-trigger")
+                    time_input["children"][0]["value"] = "15:31"
+                result = await super().evaluate(js, *args)
+                if submitting and self.cancel_after_submit and rt.cancel_event is not None:
+                    rt.cancel_event.set()
+                return result
+
+        factory = FakeBrowserSessionFactory(lambda url, idx: ScheduleDriftPage(f"target_{idx}", dom))
         rt = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory, wizard_poll_interval=0, details_poll_interval=0)
 
         async def scenario():
@@ -320,7 +343,23 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             self.assertEqual(obs_sched["displayed_schedule_rfc3339"], "2026-12-01T15:30:00+08:00")
 
             # Submit opens confirmation dialog and inspect_state reports genuine receipt_confirmed + confirmed_video_id!
-            obs_done = await rt.execute_action(tab_id, "UC_PROD_1", {"kind": "submit_save_or_schedule"})
+            with self.assertRaisesRegex(RuntimeError, "requested instant"):
+                await rt.execute_action(tab_id, "UC_PROD_1", {
+                    "kind": "submit_save_or_schedule", "schedule_utc": "2026-12-01T07:31:00Z",
+                })
+            page.change_schedule_on_submit = True
+            with self.assertRaisesRegex(RuntimeError, "changed before submission"):
+                await rt.execute_action(tab_id, "UC_PROD_1", {
+                    "kind": "submit_save_or_schedule", "schedule_utc": "2026-12-01T07:30:00Z",
+                })
+            page.change_schedule_on_submit = False
+            time_input = next(node for node in page.dom_state["nodes"] if node["id"] == "time-of-day-trigger")
+            time_input["children"][0]["value"] = "15:30"
+            page.cancel_after_submit = True
+            rt.cancel_event = asyncio.Event()
+            obs_done = await rt.execute_action(tab_id, "UC_PROD_1", {
+                "kind": "submit_save_or_schedule", "schedule_utc": "2026-12-01T07:30:00Z",
+            })
             self.assertTrue(obs_done["receipt_confirmed"])
             self.assertEqual(obs_done["confirmed_video_id"], "vid_real_rcpt1")
             # Receipt dialog has no schedule date inputs -> displayed_schedule_rfc3339 is None (not stale background inputs).
@@ -909,6 +948,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                         ]},
                         {"tag": "A", "id": "video-link", "attrs": {"href": "https://youtu.be/JUmN4yXUIas"}},
                         {"tag": "YTCP-BUTTON", "id": "next-button", "text": "继续"},
+                        {"tag": "TP-YT-PAPER-RADIO-BUTTON", "attrs": {"name": "PRIVATE"}, "checked": True},
                         {"tag": "YTCP-BUTTON", "id": "done-button", "text": "保存"},
                     ]},
                 ]},
@@ -950,7 +990,9 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     )
 
             # 2) submit_save_or_schedule waits while Save is in flight until dialog closes cleanly.
-            obs_save = await rt.execute_action(tab_id, "UCqBh95liOH35EUQNGeE6nQQ", {"kind": "submit_save_or_schedule"})
+            obs_save = await rt.execute_action(tab_id, "UCqBh95liOH35EUQNGeE6nQQ", {
+                "kind": "submit_save_or_schedule", "visibility": "private",
+            })
             self.assertIsNone(obs_save["wizard_step"])
             self.assertIsNone(obs_save["draft_video_id"])
 
@@ -1143,6 +1185,10 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             "midroll_input": "",
             "midrolls_saved": False,
             "automatic_slots": False,
+            "auto_only_probe": 0,
+            "auto_only_clicks": 0,
+            "verify_saved": False,
+            "midroll_back_clicks": 0,
             "ad_none_checked": False,
             "ad_submit_ticks": 0,
             "ad_submitted": False,
@@ -1163,6 +1209,8 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
 
             async def evaluate(self, js: str, *args: Any) -> str:
                 # Advance delayed async mounts on each poll tick.
+                if state["auto_only_probe"] and "const clicked = enable" in js:
+                    state["auto_only_probe"] += 1
                 if state["mon_dropdown_open"] > 0:
                     state["mon_dropdown_open"] += 1
                 if state["midroll_modal_ticks"] > 0:
@@ -1204,6 +1252,12 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                             "attrs": {"data-on-click": "open_midrolls"},
                             "text": "Manage mid-rolls",
                         })
+                    if state["auto_only_probe"] >= 3:
+                        children.append({
+                            "tag": "YTCP-CHECKBOX-LIT", "id": "auto-midrolls-checkbox",
+                            "checked": bool(state["auto_only_clicks"]),
+                            "attrs": {"data-on-click": "enable_auto_only"},
+                        })
                     if state["midroll_ineligible"]:
                         children.append({
                             "tag": "DIV",
@@ -1219,8 +1273,9 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                                  "attrs": {"role": "checkbox", "aria-label": "Automatic ad slots", "data-on-click": "enable_auto"}},
                                 {"tag": "BUTTON", "attrs": {"data-on-click": "record_midroll"}, "text": "Insert ad slot"},
                                 {"tag": "BUTTON", "attrs": {"data-on-click": "save_midrolls",
-                                 "aria-disabled": "false" if state["automatic_slots"] and len(state["midrolls"]) == 4 else "true"},
+                                 "aria-disabled": "false" if not state["verify_saved"] and state["automatic_slots"] and len(state["midrolls"]) == 4 else "true"},
                                  "text": "Continue"},
+                                {"tag": "BUTTON", "attrs": {"data-on-click": "midroll_back"}, "text": "Back"},
                             ],
                         })
                 elif state["step"] == "ad_suitability":
@@ -1261,6 +1316,8 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     if (this.attrs['data-on-click'] === 'open_midrolls') { global.__events.push('open_midrolls'); }
                     if (this.attrs['data-on-click'] === 'save_midrolls') { global.__events.push('save_midrolls'); }
                     if (this.attrs['data-on-click'] === 'enable_auto') { global.__events.push('enable_auto'); }
+                    if (this.attrs['data-on-click'] === 'enable_auto_only') { global.__events.push('enable_auto_only'); }
+                    if (this.attrs['data-on-click'] === 'midroll_back') { global.__events.push('midroll_back'); }
                     if (this.attrs['data-on-click'] === 'record_midroll') { global.__events.push('record_semantic_midroll'); }
                     if (this.attrs['data-on-click'] === 'check_ad_none') { global.__events.push('check_ad_none'); }
                     if (this.attrs['data-on-click'] === 'submit_ad') { global.__events.push('submit_ad'); }
@@ -1288,10 +1345,18 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                         state["mon_done"] = True
                     elif ev == "open_midrolls" and state["midroll_modal_ticks"] == 0:
                         state["midroll_modal_ticks"] = 1
+                        if state["verify_saved"]:
+                            state["midrolls_saved"] = False
                     elif ev == "save_midrolls":
                         state["midrolls_saved"] = True
                     elif ev == "enable_auto":
                         state["automatic_slots"] = True
+                    elif ev == "enable_auto_only":
+                        state["auto_only_clicks"] += 1
+                    elif ev == "midroll_back":
+                        state["midroll_back_clicks"] += 1
+                        state["midroll_modal_ticks"] = 0
+                        state["midrolls_saved"] = True
                     elif ev == "record_semantic_midroll":
                         state["midrolls"].append(out["midrollInput"])
                     elif ev == "check_ad_none":
@@ -1330,6 +1395,20 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             self.assertTrue(state["midrolls_saved"])
             self.assertTrue(state["automatic_slots"])
             self.assertEqual(state["midrolls"], ["00:00:00:00", "00:03:00:00", "00:06:00:00", "00:09:00:00"])
+
+            state["verify_saved"] = True
+            state["midroll_modal_ticks"] = 0
+            await rt.execute_action(tab_id, "UC_ASYNC_MON", {
+                "kind": "configure_monetization", "enable_ads": True, "ad_slots": [0, 180, 360, 540],
+            })
+            self.assertEqual(state["midroll_back_clicks"], 2)
+            self.assertEqual(len(state["midrolls"]), 4)
+
+            state["auto_only_probe"] = 1
+            await rt.execute_action(tab_id, "UC_ASYNC_MON", {
+                "kind": "configure_monetization", "enable_ads": True, "ad_slots": [],
+            })
+            self.assertEqual(state["auto_only_clicks"], 1)
 
             state["midroll_ineligible"] = True
             state["midroll_modal_ticks"] = 0
