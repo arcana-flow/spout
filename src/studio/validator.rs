@@ -31,8 +31,6 @@ pub enum StudioAction {
     ConfigureMonetization {
         enable_ads: bool,
         ad_slots: Vec<u64>,
-        #[serde(default)]
-        branch_id: Option<String>,
     },
     CertifyAdSuitabilityNone,
     ConfigureVisibility {
@@ -253,7 +251,6 @@ pub fn validate_action(
         StudioAction::ConfigureMonetization {
             enable_ads,
             ad_slots,
-            branch_id,
         } => {
             if !state.monetization_enabled {
                 return Err(
@@ -272,13 +269,6 @@ pub fn validate_action(
                     "refused configure_monetization: ad_slots do not match upload intent"
                         .to_string(),
                 );
-            }
-            if let Some(bid) = branch_id
-                && !allowed_branches.iter().any(|b| b == bid)
-            {
-                return Err(format!(
-                    "refused configure_monetization: branch '{bid}' is not in predefined allowed branches"
-                ));
             }
             Ok(())
         }

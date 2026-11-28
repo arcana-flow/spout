@@ -269,6 +269,30 @@ class StudioBridgePureHelpersTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "node required to execute Studio bridge JS fixtures")
 class StudioBridgeProductionJsDomTest(unittest.TestCase):
+    def test_branch_click_requires_observable_selection(self) -> None:
+        page = NodeBackedPage("tab_branch", {
+            "url": "https://studio.youtube.com/channel/UC_BRANCH/videos/upload",
+            "nodes": [
+                {"tag": "BUTTON", "attrs": {"data-branch-id": "unconfirmed"}},
+                {"tag": "TP-YT-PAPER-RADIO-BUTTON", "attrs": {"data-branch-id": "confirmed"}},
+            ],
+        })
+        runtime = studio_runtime.StudioBridgeRuntime(details_poll_interval=0, details_max_polls=2)
+        runtime.pages_by_id["tab_branch"] = page
+
+        async def scenario():
+            for branch in ("missing", "unconfirmed"):
+                with self.assertRaisesRegex(RuntimeError, "missing predefined branch|did not confirm"):
+                    await runtime.execute_action("tab_branch", "UC_BRANCH", {
+                        "kind": "select_branch", "branch_id": branch,
+                    })
+            await runtime.execute_action("tab_branch", "UC_BRANCH", {
+                "kind": "select_branch", "branch_id": "confirmed",
+            })
+            self.assertEqual([node["clicks"] for node in page.dom_state["nodes"]], [1, 1])
+
+        asyncio.run(scenario())
+
     def _run(self, coro):
         return asyncio.run(coro)
 
@@ -371,7 +395,6 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     "kind": "configure_monetization",
                     "enable_ads": True,
                     "ad_slots": [45, 125],
-                    "branch_id": "manual_midroll_editor",
                 },
             )
             self.assertEqual(sess.pages[0].midrolls_recorded, ["00:00:45:00", "00:02:05:00"])

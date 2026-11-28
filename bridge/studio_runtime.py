@@ -211,7 +211,6 @@ INSPECT_STATE_JS = _load_wizard_script("observation/inspect_wizard.js")
 INSPECT_CHANNEL_VIDEOS_JS = _load_wizard_script("observation/inspect_channel_videos.js")
 INSPECT_LIVE_STATUS_JS = _load_wizard_script("observation/inspect_video_status.js")
 
-ADS_CHOOSE_MIDROLL_MODE_JS = _load_wizard_script("ads/choose_midroll_mode.js")
 ADS_EDIT_MIDROLL_SLOTS_JS = _load_wizard_script("ads/edit_midroll_slots.js")
 ADS_ENABLE_AUTOMATIC_MIDROLLS_JS = _load_wizard_script("ads/enable_automatic_midrolls.js")
 ADS_ENABLE_MONETIZATION_JS = _load_wizard_script("ads/enable_monetization.js")
@@ -719,7 +718,6 @@ class StudioBridgeRuntime:
         elif kind == "configure_monetization":
             ad_slots_raw = action.get("ad_slots") or []
             formatted_slots = [format_midroll_timestamp(int(s)) for s in ad_slots_raw]
-            branch_id = str(action.get("branch_id") or "")
             max_polls = max(1, min(20, self._details_max_polls))
 
             # Phase 1: Bounded wait for monetization ON radio (or dropdown trigger that reveals it).
@@ -744,9 +742,6 @@ class StudioBridgeRuntime:
                 raise RuntimeError(last_err)
 
             # Optional predefined branch selection (when decision model chose one).
-            if branch_id:
-                await self._eval_json(page, ADS_CHOOSE_MIDROLL_MODE_JS, branch_id, expected_video_id=expected_video_id)
-
             # Phase 2: Manual mid-roll ad slots (with bounded waits for trigger + async editor modal)
             # OR default automatic mid-rolls.
             if formatted_slots:
@@ -919,11 +914,13 @@ class StudioBridgeRuntime:
             if not branch_id:
                 raise ValueError("select_branch requires non-empty branch_id")
             await self._run_required_js(
-                page,
-                ADS_SELECT_BRANCH_JS,
-                branch_id,
-                expected_video_id=expected_video_id,
+                page, ADS_SELECT_BRANCH_JS, branch_id, True, expected_video_id=expected_video_id
             )
+            async for _ in self._poll(12, self._details_poll_interval, bounded=True):
+                selected = await self._eval_json(page, ADS_SELECT_BRANCH_JS, branch_id, False)
+                if selected.get("confirmed"):
+                    return await self.inspect_state(tab_id)
+            raise RuntimeError(f"Studio did not confirm selected branch '{branch_id}'")
         elif kind == "submit_save_or_schedule":
             prev_draft_id = before_action.get("draft_video_id")
             visibility = action.get("visibility")

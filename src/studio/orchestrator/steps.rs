@@ -31,20 +31,28 @@ pub(super) fn run_step(
         }));
     }
 
-    // If multiple predefined branches apply at this step (and action itself isn't already carrying one
-    // or merely advancing to the next wizard step), invoke the bounded decision model to choose
-    // strictly among the enumerated branches.
-    if state.available_branches.len() > 1
-        && !matches!(
-            action,
-            StudioAction::ConfigureMonetization {
-                branch_id: Some(_),
-                ..
-            } | StudioAction::AdvanceWizardStep
-        )
+    // Built-in ad controls are handled by the upload intent. A model only
+    // chooses among alternate page-provided routes when configured.
+    if models.has_decision_model() && !matches!(action, StudioAction::AdvanceWizardStep) {
+        state = inspect_and_check_gate(tab_id, intent, checkpoint, creation, bridge, hooks)?;
+    }
+    let alternatives: Vec<_> = state
+        .available_branches
+        .iter()
+        .filter(|branch| {
+            !matches!(
+                branch.id.as_str(),
+                "auto_midrolls" | "manual_midroll_editor"
+            )
+        })
+        .cloned()
+        .collect();
+    if models.has_decision_model()
+        && alternatives.len() > 1
+        && !matches!(action, StudioAction::AdvanceWizardStep)
     {
         let choice = models
-            .select_branch(step_name, intent, &state, &state.available_branches)
+            .select_branch(step_name, intent, &state, &alternatives)
             .map_err(|err| {
                 Box::new(StudioOutcome::Failed {
                     checkpoint: checkpoint.clone(),

@@ -720,32 +720,11 @@ pub fn run_studio_upload(
             && state.monetization_enabled
             && state.wizard_step.as_deref() != Some("ad_suitability")
         {
-            let selected_branch = if state.available_branches.len() > 1 {
-                match models.select_branch(
-                    "monetization",
-                    intent,
-                    &state,
-                    &state.available_branches,
-                ) {
-                    Ok(choice) => Some(choice.branch_id),
-                    Err(err) => {
-                        let _ = bridge.detach_keep_alive();
-                        return StudioOutcome::Failed {
-                            checkpoint,
-                            error: err,
-                        };
-                    }
-                }
-            } else {
-                None
-            };
-
             state = match run_step(
                 "configure_monetization",
                 StudioAction::ConfigureMonetization {
                     enable_ads: true,
                     ad_slots: intent.ad_slots.clone(),
-                    branch_id: selected_branch,
                 },
                 &tab_id,
                 intent,

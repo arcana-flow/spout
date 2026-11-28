@@ -352,26 +352,13 @@ fn production_e2e_ordinary_private_save_async_wizard_and_status() {
 }
 
 #[test]
-fn production_e2e_monetized_scheduled_upload_with_decision_model_and_midrolls() {
+fn production_e2e_monetized_scheduled_upload_uses_intent_without_model() {
     let cdp = LocalHttpServer::cdp_server("Chrome/158.0.0.0");
     let decision_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let decision_calls_bg = Arc::clone(&decision_calls);
     let decision_srv = LocalHttpServer::start(Arc::new(move |_, _, body| {
         decision_calls_bg.fetch_add(1, Ordering::SeqCst);
-        // Verify decision model received the real JS-detected monetization branches.
-        assert!(body.contains("auto_midrolls"));
-        assert!(body.contains("manual_midroll_editor"));
-        (
-            200,
-            json!({
-                "choices": [{
-                    "message": {
-                        "content": "{\"branch_id\":\"manual_midroll_editor\",\"reason\":\"manual ad slots requested\"}"
-                    }
-                }]
-            })
-            .to_string(),
-        )
+        (400, body.len().to_string())
     }));
 
     let mut init = base_state("UC_PROD_MON_1", "vid_mon_sched_1");
@@ -427,7 +414,7 @@ fn production_e2e_monetized_scheduled_upload_with_decision_model_and_midrolls() 
         view["receipt"]["scheduled_publish_at"],
         "2026-12-01T07:30:00Z"
     );
-    assert_eq!(decision_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(decision_calls.load(Ordering::SeqCst), 0);
 
     let st = harness.read_state();
     assert_eq!(st["video_files"].as_array().unwrap().len(), 1);

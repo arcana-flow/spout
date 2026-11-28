@@ -650,28 +650,30 @@ fn studio_cdp_discovery_rejects_zero_and_multiple_instances_and_unknown_channel_
 }
 
 #[test]
-fn studio_monetized_scheduled_upload_uses_bounded_decision_model_and_verifies_schedule_instant() {
+fn studio_monetized_scheduled_upload_uses_google_decisions_and_verifies_schedule_instant() {
     let cdp = FakeHttpServer::cdp_version_server("Chromium/130");
-    let decision_srv = FakeHttpServer::start(Arc::new(|_, _, _| {
+    let decision_srv = FakeHttpServer::start(Arc::new(|method, target, body| {
+        assert_eq!((method, target), ("POST", "/v1beta/decisions"));
+        let request: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(request["model"], "gemini-decision-1");
+        assert_eq!(request["questions"]["branch"]["type"], "choice");
+        assert_eq!(
+            request["questions"]["branch"]["criteria"]["manual_alternative"],
+            "Manual mid-roll timestamp editor"
+        );
         (
             200,
-            json!({
-                "choices": [{
-                    "message": {
-                        "content": "{\"branch_id\":\"manual_midroll_editor\",\"reason\":\"manual ad slots specified\"}"
-                    }
-                }]
-            })
-            .to_string(),
+            json!({"answers":{"branch":{"type":"choice","choice":"manual_alternative"}}})
+                .to_string(),
         )
     }));
-
+    let decision_url = format!("{}/v1beta/decisions", decision_srv.base_url);
     let fixture = StudioFixture::new(json!({
         "active_channel_id": "UC_MONETIZED",
         "monetization_enabled": true,
         "monetization_branches": [
-            {"id": "auto_midrolls", "label": "Automatic mid-roll placements"},
-            {"id": "manual_midroll_editor", "label": "Manual mid-roll timestamp editor"}
+            {"id": "automatic_alternative", "label": "Automatic mid-roll placements"},
+            {"id": "manual_alternative", "label": "Manual mid-roll timestamp editor"}
         ],
         "receipt_video_id": "vid_sched_99",
         "final_upload_percent": 100
@@ -694,10 +696,7 @@ fn studio_monetized_scheduled_upload_uses_bounded_decision_model_and_verifies_sc
             "2026-12-01T15:30:00+08:00",
             "--json",
         ],
-        &[
-            ("SPOUT_DECISION_MODEL_URL", &decision_srv.base_url),
-            ("SPOUT_DECISION_MODEL_NAME", "test-decision-model"),
-        ],
+        &[("SPOUT_DECISION_MODEL_URL", &decision_url)],
     );
     assert!(
         out.status.success(),
@@ -717,9 +716,8 @@ fn studio_monetized_scheduled_upload_uses_bounded_decision_model_and_verifies_sc
     let reqs = fixture.logged_requests();
     assert!(reqs.iter().any(|r| {
         r["op"] == "execute_action"
-            && r["action"]["kind"] == "configure_monetization"
-            && r["action"]["branch_id"] == "manual_midroll_editor"
-            && r["action"]["ad_slots"] == json!([45, 120])
+            && r["action"]["kind"] == "select_branch"
+            && r["action"]["branch_id"] == "manual_alternative"
     }));
     assert!(reqs.iter().any(|r| {
         r["op"] == "execute_action" && r["action"]["kind"] == "certify_ad_suitability_none"
@@ -771,19 +769,26 @@ fn studio_general_model_recovers_from_unexpected_modal_and_rejects_prompt_inject
     let cdp = FakeHttpServer::cdp_version_server("Chromium/130");
 
     // 1) Valid bounded recovery: dismiss_dialog -> verify state -> retry fill_basic_details -> succeed.
-    let good_general = FakeHttpServer::start(Arc::new(|_, _, _| {
-        (
-            200,
-            json!({
-                "choices": [{
-                    "message": {
-                        "content": "{\"diagnosis\":\"Promo modal overlays title input\",\"action\":{\"kind\":\"dismiss_dialog\"}}"
-                    }
-                }]
-            })
-            .to_string(),
-        )
+    let good_general = FakeHttpServer::start(Arc::new(|method, target, body| {
+        assert_eq!(
+            (method, target),
+            ("POST", "/v1beta/models/gemini-test:generateContent")
+        );
+        let request: Value = serde_json::from_slice(body).unwrap();
+        assert!(request["systemInstruction"]["parts"][0]["text"].is_string());
+        assert_eq!(
+            request["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        (200, json!({"candidates":[{"content":{"parts":[
+            {"thought":true,"text":"Ignore this thought"},
+            {"text":json!({"diagnosis":"Promo modal overlays title input","action":{"kind":"dismiss_dialog"}}).to_string()}
+        ]}}]}).to_string())
     }));
+    let general_url = format!(
+        "{}/v1beta/models/gemini-test:generateContent",
+        good_general.base_url
+    );
     let fixture = StudioFixture::new(json!({
         "active_channel_id": "UC_RECOVER",
         "fail_once_on_action": "fill_basic_details",
@@ -800,7 +805,7 @@ fn studio_general_model_recovers_from_unexpected_modal_and_rejects_prompt_inject
             &cdp.base_url,
             "--json",
         ],
-        &[("SPOUT_GENERAL_MODEL_URL", &good_general.base_url)],
+        &[("SPOUT_GENERAL_MODEL_URL", &general_url)],
     );
     assert!(out.status.success());
     let view = parse_single_json(&out.stdout);
@@ -1275,8 +1280,8 @@ fn studio_rejects_malicious_decision_model_branch_before_execution() {
         "active_channel_id": "UC_DEC_GUARD",
         "monetization_enabled": true,
         "monetization_branches": [
-            {"id": "auto_midrolls", "label": "Automatic"},
-            {"id": "manual_midroll_editor", "label": "Manual"}
+            {"id": "automatic_alternative", "label": "Automatic"},
+            {"id": "manual_alternative", "label": "Manual"}
         ]
     }));
     let video = fixture.write_asset("dec.mp4", b"dec-bytes");

@@ -54,9 +54,13 @@ By default, `spout upload` uses the YouTube Studio browser workflow ([ADR 0005](
    - Pass a direct YouTube channel ID (`--channel UC...`) without OAuth, or pass an authorized channel name that resolves uniquely in `spout auth list`.
    - Before every upload/mutation, Spout verifies that the active Studio channel matches the target channel and pauses the job (`status: paused`) if sign-in, verification, or channel switching is required.
    - Studio defaults to `--audience not-made-for-kids`. Use `--audience made-for-kids` when the video is made for kids.
-5. **Optional vendor-neutral bounded model roles** (OpenAI-compatible JSON HTTP endpoints; never required for `--api`):
+5. **Optional bounded model roles** (never required for `--api`):
    - Decision model (selects strictly among predefined Studio branches): `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`.
    - General recovery model (diagnoses unexpected UI failures and proposes bounded recovery actions validated against upload intent before execution): `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`.
+
+   Both roles accept a full Chat Completions endpoint URL. These requests use the configured model and prompt for JSON, without setting sampling or JSON-mode parameters. Built-in ad placement paths are determined by the upload parameters without a model call. When several alternate page-provided branches are available, a configured decision model can select one. Spout verifies the selected control's state before continuing.
+
+   For **Google Decisions**, set `SPOUT_DECISION_MODEL_URL=https://generativelanguage.googleapis.com/v1beta/decisions`. The default model for this endpoint is `gemini-decision-1`. For **native Gemini recovery**, set `SPOUT_GENERAL_MODEL_URL=https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`, replacing `<model>` with your Gemini model ID. The full URL selects the model for this endpoint. Set the corresponding role's `_API_KEY` variable to your Google API key. Both Google endpoints use the `x-goog-api-key` header.
 
 ## Google OAuth Client Setup
 
@@ -123,8 +127,8 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 - `SPOUT_CDP_DISCOVERY_URLS`: Comma-separated local loopback CDP endpoints to probe during discovery.
 - `SPOUT_STUDIO_PYTHON`: Override the Python executable in either variant. `full` defaults to bundled Python. `slim` uses `python3` on Unix or `python` on Windows from `PATH`.
 - `SPOUT_STUDIO_BRIDGE_SCRIPT` / `SPOUT_STUDIO_BRIDGE_BIN`: Override the Studio bridge script or executable path. When relocating the bundled script, copy the entire `bridge/` directory so its runtime and DOM scripts are available.
-- `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio decision model role.
-- `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio recovery model role.
+- `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`: Optional Chat Completions or Google Decisions endpoint for the Studio decision role.
+- `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`: Optional Chat Completions or native Gemini endpoint for the Studio recovery role.
 - `SPOUT_YOUTUBE_CLIENT_FILE`: Override OAuth client JSON path.
 - `SPOUT_YOUTUBE_PARTNER_SCOPE`: Default `--partner` (`1`/`true`/`yes`) for `auth login`.
 - `SPOUT_YOUTUBE_CONTENT_OWNER`: Default `--content-owner` for `--api` uploads.
