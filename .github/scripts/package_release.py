@@ -26,9 +26,10 @@ WINDOWS = os.name == "nt"
 BUNDLED_PYTHON = Path("python/python.exe" if WINDOWS else "python/bin/python3")
 
 
-def install_dependencies(python: Path) -> None:
+def install_dependencies(python: Path, *, target_python: Path | None = None) -> None:
+    target = ["--python", target_python] if target_python is not None else []
     subprocess.run([
-        python, "-I", "-m", "pip", "--isolated", "install", "--require-hashes",
+        python, "-I", "-m", "pip", "--isolated", *target, "install", "--require-hashes",
         "--only-binary=:all:", "--no-compile", "--quiet", "-r", ROOT / "bridge/requirements.lock",
     ], check=True)
 
@@ -107,9 +108,11 @@ def main() -> None:
         bundle_runtime(stage, temporary, args.target)
         full = Path(shutil.make_archive(f"{prefix}-full", fmt, stage))
 
-        subprocess.run([sys.executable, "-m", "venv", temporary / "external"], check=True)
+        # Use the verified runtime's pip to evaluate platform markers for both
+        # environments. ensurepip on the runner can seed an older pip.
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", temporary / "external"], check=True)
         external = temporary / ("external/Scripts/python.exe" if WINDOWS else "external/bin/python3")
-        install_dependencies(external)
+        install_dependencies(stage / BUNDLED_PYTHON, target_python=external)
         smoke_test(slim, temporary, args.binary.name, external, full=False)
         smoke_test(full, temporary, args.binary.name, external, full=True)
 
