@@ -2,7 +2,7 @@
 
 Spout selects the upload implementation based on the target platform. The CLI and background jobs share submission and result models, while each implementation owns authorization, video transfer, and platform-specific settings. Bilibili's upload method will be decided when it is added.
 
-For YouTube, Spout uses reqwest and the official YouTube Data API resumable upload protocol. Progress reflects bytes acknowledged by YouTube. If the network connection drops during execution, Spout queries the existing session and resumes from the acknowledged offset.
+The original YouTube implementation uses reqwest and the official YouTube Data API resumable upload protocol. [ADR 0005](0005-youtube-studio-primary-route.md) changes the route priority for YouTube. On the API route, progress reflects bytes acknowledged by YouTube. If the network connection drops during execution, Spout queries the existing session and resumes from the acknowledged offset.
 
 YouTube Shorts compatibility, including Shorts-specific thumbnail handling and verification, is outside the v1 scope.
 

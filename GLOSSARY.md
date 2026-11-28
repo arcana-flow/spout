@@ -16,6 +16,10 @@ A channel the user has authorized Spout to upload to. Users can select it by nam
 **Upload**  
 The operation of submitting one video and its metadata to one target channel on one platform.
 
+**Upload Route**
+
+A way to carry out an upload for its target channel. Each upload has one route selected when it is submitted.
+
 **Visibility**  
 The audience the user selects for an uploaded video. The options are private, unlisted, and public.
 

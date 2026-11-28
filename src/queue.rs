@@ -175,6 +175,8 @@ impl JobMode {
 pub enum JobStatus {
     Queued,
     Running,
+    Paused,
+    PendingConfirmation,
     Succeeded,
     Partial,
     Failed,
@@ -187,6 +189,8 @@ impl JobStatus {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::Paused => "paused",
+            Self::PendingConfirmation => "pending_confirmation",
             Self::Succeeded => "succeeded",
             Self::Partial => "partial",
             Self::Failed => "failed",
@@ -198,7 +202,13 @@ impl JobStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Succeeded | Self::Partial | Self::Failed | Self::Cancelled | Self::Interrupted
+            Self::Paused
+                | Self::PendingConfirmation
+                | Self::Succeeded
+                | Self::Partial
+                | Self::Failed
+                | Self::Cancelled
+                | Self::Interrupted
         )
     }
 
@@ -209,7 +219,12 @@ impl JobStatus {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::Partial | Self::Failed | Self::Cancelled | Self::Interrupted
+            Self::Paused
+                | Self::PendingConfirmation
+                | Self::Partial
+                | Self::Failed
+                | Self::Cancelled
+                | Self::Interrupted
         )
     }
 
@@ -217,6 +232,8 @@ impl JobStatus {
         match raw {
             "queued" => Ok(Self::Queued),
             "running" => Ok(Self::Running),
+            "paused" => Ok(Self::Paused),
+            "pending_confirmation" => Ok(Self::PendingConfirmation),
             "succeeded" => Ok(Self::Succeeded),
             "partial" => Ok(Self::Partial),
             "failed" => Ok(Self::Failed),
@@ -292,6 +309,9 @@ impl CreationState {
 pub enum CheckedCreation {
     NotCreated,
     Known(String),
+    /// Resumes an existing unconfirmed Studio draft bound to its original tab without
+    /// resetting `CreationState::Unconfirmed` back to `None`.
+    ResumeUnconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -329,6 +349,16 @@ pub enum JobOutcome {
         result: Option<Value>,
         creation: Option<CreationState>,
     },
+    Paused {
+        result: Option<Value>,
+        error: Option<String>,
+        creation: Option<CreationState>,
+    },
+    PendingConfirmation {
+        result: Option<Value>,
+        error: Option<String>,
+        creation: Option<CreationState>,
+    },
     Partial {
         result: Option<Value>,
         error: Option<String>,
@@ -354,6 +384,22 @@ impl JobOutcome {
     pub fn succeeded(result: Option<Value>) -> Self {
         Self::Succeeded {
             result,
+            creation: None,
+        }
+    }
+
+    pub fn paused(result: Option<Value>, error: Option<String>) -> Self {
+        Self::Paused {
+            result,
+            error,
+            creation: None,
+        }
+    }
+
+    pub fn pending_confirmation(result: Option<Value>, error: Option<String>) -> Self {
+        Self::PendingConfirmation {
+            result,
+            error,
             creation: None,
         }
     }
@@ -392,6 +438,8 @@ impl JobOutcome {
     pub fn with_creation(mut self, new_creation: CreationState) -> Self {
         match &mut self {
             Self::Succeeded { creation, .. }
+            | Self::Paused { creation, .. }
+            | Self::PendingConfirmation { creation, .. }
             | Self::Partial { creation, .. }
             | Self::Failed { creation, .. }
             | Self::Cancelled { creation, .. }
@@ -405,6 +453,8 @@ impl JobOutcome {
     pub fn with_result(mut self, new_result: Value) -> Self {
         match &mut self {
             Self::Succeeded { result, .. }
+            | Self::Paused { result, .. }
+            | Self::PendingConfirmation { result, .. }
             | Self::Partial { result, .. }
             | Self::Failed { result, .. }
             | Self::Cancelled { result, .. }
@@ -418,6 +468,8 @@ impl JobOutcome {
     fn status(&self) -> JobStatus {
         match self {
             Self::Succeeded { .. } => JobStatus::Succeeded,
+            Self::Paused { .. } => JobStatus::Paused,
+            Self::PendingConfirmation { .. } => JobStatus::PendingConfirmation,
             Self::Partial { .. } => JobStatus::Partial,
             Self::Failed { .. } => JobStatus::Failed,
             Self::Cancelled { .. } => JobStatus::Cancelled,
@@ -435,6 +487,16 @@ impl JobOutcome {
     ) {
         match self {
             Self::Succeeded { result, creation } => (JobStatus::Succeeded, result, None, creation),
+            Self::Paused {
+                result,
+                error,
+                creation,
+            } => (JobStatus::Paused, result, error, creation),
+            Self::PendingConfirmation {
+                result,
+                error,
+                creation,
+            } => (JobStatus::PendingConfirmation, result, error, creation),
             Self::Partial {
                 result,
                 error,
@@ -799,8 +861,9 @@ impl Queue {
             ready_dir,
         };
 
-        let conn = queue.open_conn_init()?;
+        let mut conn = queue.open_conn_init()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_jobs_schema_if_needed(&mut conn)?;
         drop(conn);
 
         queue.recover_crashed_jobs()?;
@@ -953,7 +1016,7 @@ impl Queue {
             load_job_tx(&tx, job_id)?.ok_or_else(|| QueueError::JobNotFound(job_id.to_string()))?;
 
         match existing.status {
-            JobStatus::Queued => {
+            JobStatus::Queued | JobStatus::Paused | JobStatus::PendingConfirmation => {
                 let now = now_rfc3339();
                 tx.execute(
                     "UPDATE jobs
@@ -1336,6 +1399,18 @@ impl Queue {
                 }
                 (candidate, source.checkpoint.clone(), source.progress)
             }
+            Some(CheckedCreation::ResumeUnconfirmed) => match lineage_known {
+                Some(existing_id) => (
+                    CreationState::Known(existing_id.to_string()),
+                    source.checkpoint.clone(),
+                    source.progress,
+                ),
+                None => (
+                    CreationState::Unconfirmed,
+                    source.checkpoint.clone(),
+                    source.progress,
+                ),
+            },
         };
 
         let next_checkpoint = prepare(&source, &lineage, &next_creation, next_checkpoint)?;
@@ -1992,12 +2067,71 @@ SELECT
     created_at, started_at, finished_at, updated_at
 FROM jobs";
 
+fn migrate_jobs_schema_if_needed(conn: &mut Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let migration_res = (|| -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let table_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(sql) = table_sql else {
+            return Ok(());
+        };
+        if sql.contains("'paused'") && sql.contains("'pending_confirmation'") {
+            return Ok(());
+        }
+        tx.execute_batch(
+            "CREATE TABLE jobs_new (
+                seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+                id                 TEXT NOT NULL UNIQUE,
+                mode               TEXT NOT NULL CHECK (mode IN ('background', 'foreground')),
+                status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'paused', 'pending_confirmation', 'succeeded', 'partial', 'failed', 'cancelled', 'interrupted')),
+                payload            TEXT NOT NULL,
+                checkpoint         TEXT,
+                result             TEXT,
+                error              TEXT,
+                acknowledged_bytes INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged_bytes >= 0),
+                total_bytes        INTEGER CHECK (total_bytes IS NULL OR total_bytes >= 0),
+                creation_state     TEXT NOT NULL DEFAULT 'none' CHECK (creation_state IN ('none', 'unconfirmed', 'known')),
+                creation_id        TEXT,
+                cancel_requested   INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+                retry_of           TEXT REFERENCES jobs_new(id),
+                root_job_id        TEXT NOT NULL REFERENCES jobs_new(id),
+                attempt            INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+                created_at         TEXT NOT NULL,
+                started_at         TEXT,
+                finished_at        TEXT,
+                updated_at         TEXT NOT NULL,
+                CHECK (
+                    (creation_state = 'known' AND creation_id IS NOT NULL AND length(trim(creation_id)) > 0)
+                    OR (creation_state IN ('none', 'unconfirmed') AND creation_id IS NULL)
+                )
+            );
+            INSERT INTO jobs_new SELECT * FROM jobs;
+            DROP TABLE jobs;
+            ALTER TABLE jobs_new RENAME TO jobs;
+            CREATE INDEX IF NOT EXISTS idx_jobs_mode_status_seq ON jobs(mode, status, seq);
+            CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+            CREATE INDEX IF NOT EXISTS idx_jobs_root_seq ON jobs(root_job_id, seq);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_root_attempt ON jobs(root_job_id, attempt);",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.pragma_update(None, "foreign_keys", "ON");
+    migration_res
+}
+
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS jobs (
     seq                INTEGER PRIMARY KEY AUTOINCREMENT,
     id                 TEXT NOT NULL UNIQUE,
     mode               TEXT NOT NULL CHECK (mode IN ('background', 'foreground')),
-    status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'partial', 'failed', 'cancelled', 'interrupted')),
+    status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'paused', 'pending_confirmation', 'succeeded', 'partial', 'failed', 'cancelled', 'interrupted')),
     payload            TEXT NOT NULL,
     checkpoint         TEXT,
     result             TEXT,

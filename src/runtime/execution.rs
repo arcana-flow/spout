@@ -4,16 +4,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::{self, AuthError};
-use crate::cli::{Platform, SourceFileError, UploadSourceSnapshots, Visibility as CliVisibility};
+use crate::cli::{
+    Audience, Platform, SourceFileError, UploadRoute, UploadSourceSnapshots,
+    Visibility as CliVisibility,
+};
 use crate::queue::{CreationState, Job, JobOutcome, QueueError, Result as QueueResult, RunningJob};
 use crate::upload::{self, Checkpoint, Hooks, Outcome, Stage, Submit, Visibility};
 
 use super::UploadClientConfig;
 
+mod studio;
+
+use studio::{execute_studio_job_with_store, prepare_studio_retry_checkpoint};
+pub use studio::{parse_studio_checkpoint, parse_studio_receipt, resolve_studio_checkpoint};
+
+fn default_legacy_route() -> UploadRoute {
+    UploadRoute::Api
+}
+
 /// Serializable upload request persisted as the queue job payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobPayload {
     pub platform: Platform,
+    #[serde(default = "default_legacy_route")]
+    pub route: UploadRoute,
     pub channel_id: String,
     pub channel_name: String,
     pub title: String,
@@ -22,6 +36,14 @@ pub struct JobPayload {
     pub category_id: Option<String>,
     pub visibility: CliVisibility,
     #[serde(default)]
+    pub audience: Option<Audience>,
+    #[serde(default)]
+    pub publish_at: Option<String>,
+    #[serde(default)]
+    pub cdp_url: Option<String>,
+    #[serde(default)]
+    pub task_token: Option<String>,
+    #[serde(default)]
     pub ad_slots: Vec<u64>,
     #[serde(default)]
     pub content_owner: Option<String>,
@@ -29,7 +51,7 @@ pub struct JobPayload {
 }
 
 impl JobPayload {
-    /// Converts this persisted payload into a YouTube upload submission.
+    /// Converts this persisted payload into a YouTube Data API upload submission.
     pub fn to_submit(&self) -> Submit {
         Submit {
             video_path: self.snapshots.video.canonical_path.clone(),
@@ -319,8 +341,48 @@ pub fn resolve_effective_checkpoint(job: &Job) -> Result<Option<Checkpoint>, Str
     }
 }
 
-/// Extracts wrong-channel `BlockedInfo` from either `job.checkpoint` or `job.result`.
+/// Extracts wrong-channel `BlockedInfo` from either `job.checkpoint` or `job.result`
+/// (supports both API and Studio route records).
 pub fn extract_blocked_info(job: &Job) -> Option<BlockedInfo> {
+    if let Some(cp) = parse_studio_checkpoint(job.checkpoint.as_ref())
+        && let Some(b) = cp.blocked
+    {
+        return Some(BlockedInfo {
+            video_id: b.video_id,
+            expected_channel_id: b.expected_channel_id,
+            actual_channel_id: b.actual_channel_id,
+            reason: b.reason,
+        });
+    }
+    if let Some(res) = &job.result {
+        if let Some(cp) = parse_studio_checkpoint(res.get("checkpoint"))
+            && let Some(b) = cp.blocked
+        {
+            return Some(BlockedInfo {
+                video_id: b.video_id,
+                expected_channel_id: b.expected_channel_id,
+                actual_channel_id: b.actual_channel_id,
+                reason: b.reason,
+            });
+        }
+        if res.get("outcome").and_then(Value::as_str) == Some("blocked")
+            && let Some(video_id) = non_empty_str(res.get("video_id"))
+        {
+            return Some(BlockedInfo {
+                video_id: video_id.to_string(),
+                expected_channel_id: non_empty_str(res.get("expected_channel_id"))
+                    .unwrap_or_default()
+                    .to_string(),
+                actual_channel_id: non_empty_str(res.get("actual_channel_id"))
+                    .unwrap_or_default()
+                    .to_string(),
+                reason: non_empty_str(res.get("reason"))
+                    .unwrap_or("video channel mismatch")
+                    .to_string(),
+            });
+        }
+    }
+
     let from_cp = parse_checkpoint(job.checkpoint.as_ref()).ok().flatten();
     let from_res = parse_result_checkpoint(job.result.as_ref()).ok().flatten();
     for candidate in [from_cp, from_res].into_iter().flatten() {
@@ -342,8 +404,14 @@ pub fn extract_blocked_info(job: &Job) -> Option<BlockedInfo> {
     None
 }
 
-/// Returns `BlockedInfo` if any job in the lineage recorded `Checkpoint::Blocked`
-/// in either its `checkpoint` or finalized `result`.
+/// Parses a durable `StudioCheckpoint` if `value` carries a Studio checkpoint document.
+pub fn job_route(job: &Job) -> UploadRoute {
+    serde_json::from_value::<JobPayload>(job.payload.clone())
+        .map(|p| p.route)
+        .unwrap_or(UploadRoute::Api)
+}
+
+/// Resolves the latest `StudioCheckpoint` for a Studio route job from `checkpoint`, `result`, or `payload`.
 pub fn find_blocked_in_lineage(jobs: &[Job]) -> Option<BlockedInfo> {
     jobs.iter().find_map(extract_blocked_info)
 }
@@ -395,12 +463,16 @@ pub fn resolve_initial_checkpoint(job: &Job, payload: &JobPayload) -> Result<Che
 }
 
 /// Atomic validation & checkpoint preparation executed inside `Queue::retry_with`.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_retry_checkpoint(
     source: &Job,
     lineage: &[Job],
     next_creation: &CreationState,
     _default_cp: Option<Value>,
     confirmed_no_video: bool,
+    audience_override: Option<Audience>,
+    discovered_draft_id: Option<&str>,
+    submission_confirmed_override: bool,
 ) -> QueueResult<Option<Value>> {
     if let Some(blocked) = find_blocked_in_lineage(lineage) {
         return Err(QueueError::LineageConflict {
@@ -414,6 +486,24 @@ pub fn prepare_retry_checkpoint(
                 blocked.reason
             ),
         });
+    }
+
+    if job_route(source) == UploadRoute::Studio {
+        return prepare_studio_retry_checkpoint(
+            source,
+            lineage,
+            next_creation,
+            confirmed_no_video,
+            audience_override,
+            discovered_draft_id,
+            submission_confirmed_override,
+        );
+    }
+
+    if audience_override.is_some() {
+        return Err(QueueError::InvalidInput(
+            "--audience is only supported on the YouTube Studio route".to_string(),
+        ));
     }
 
     for member in lineage {
@@ -614,16 +704,65 @@ impl<S: JobStore> Hooks for QueueHooks<'_, '_, S> {
     }
 }
 
-/// Executes a foreground or background upload job against the platform runtime.
+/// Foreground progress callback dispatched by upload route.
+pub enum ProgressCallback<'p> {
+    Bytes(&'p mut dyn FnMut(u64, u64)),
+    Percent(&'p mut dyn FnMut(u8)),
+}
+
+/// Executes a foreground or background upload job on its persisted route (Studio or API).
 ///
-/// Domain, snapshot, auth, and upload failures return `Ok(JobOutcome::...)` so the
+/// Domain, snapshot, auth, browser, and upload failures return `Ok(JobOutcome::...)` so the
 /// queue records an explicit terminal outcome rather than marking the job `Interrupted`.
 pub fn execute_upload_job(
     running: &RunningJob,
-    config: &UploadClientConfig,
-    on_progress: Option<&mut dyn FnMut(u64, u64)>,
+    api_config: Option<&UploadClientConfig>,
+    progress: Option<ProgressCallback<'_>>,
 ) -> QueueResult<JobOutcome> {
-    execute_upload_job_with_store(running, config, &auth::access_token, on_progress)
+    let payload: JobPayload = match serde_json::from_value(running.job().payload.clone()) {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok(pre_run_failure_outcome(
+                format!("invalid job payload: {err}"),
+                &Checkpoint::NoVideo,
+                &running.job().creation,
+            ));
+        }
+    };
+
+    match payload.route {
+        UploadRoute::Studio => {
+            let on_pct = match progress {
+                Some(ProgressCallback::Percent(cb)) => Some(cb),
+                _ => None,
+            };
+            execute_studio_job_with_store(running, &payload, on_pct)
+        }
+        UploadRoute::Api => {
+            let owned_cfg;
+            let cfg = match api_config {
+                Some(c) => c,
+                None => match UploadClientConfig::from_env() {
+                    Ok(c) => {
+                        owned_cfg = c;
+                        &owned_cfg
+                    }
+                    Err(err) => {
+                        return Ok(pre_run_failure_outcome(
+                            err.to_string(),
+                            &Checkpoint::NoVideo,
+                            &running.job().creation,
+                        ));
+                    }
+                },
+            };
+            let on_bytes = match progress {
+                Some(ProgressCallback::Bytes(cb)) => Some(cb),
+                _ => None,
+            };
+            execute_upload_job_with_store(running, cfg, &auth::access_token, on_bytes)
+        }
+    }
 }
 
 pub(crate) fn execute_upload_job_with_store<S: JobStore>(

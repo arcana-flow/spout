@@ -472,6 +472,7 @@ fn channel_selection_by_exact_id_unique_name_and_ambiguous_name_rejection() {
     let ambig = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--channel",
         "Shared Name",
         "--json",
@@ -485,17 +486,21 @@ fn channel_selection_by_exact_id_unique_name_and_ambiguous_name_rejection() {
     let by_id = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--channel",
         "UC_DUP_2",
         "--json",
     ]);
     assert!(by_id.status.success());
-    assert_eq!(parse_single_json(&by_id.stdout)["video_id"], "vid_dup2");
+    let by_id_json = parse_single_json(&by_id.stdout);
+    assert_eq!(by_id_json["route"], "api");
+    assert_eq!(by_id_json["video_id"], "vid_dup2");
 
     // Unique name selects UC_UNIQ.
     let by_name = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--channel",
         "Unique One",
         "--json",
@@ -577,6 +582,7 @@ fn foreground_upload_and_partner_content_owner_ad_slots() {
     let mut cmd = env.cmd(&[
         "upload",
         "../clip.mp4",
+        "--api",
         "--thumbnail",
         "../thumb.png",
         "--visibility",
@@ -688,6 +694,7 @@ fn background_upload_worker_ready_progress_and_wait() {
         &[
             "upload",
             video.to_str().unwrap(),
+            "--api",
             "--background",
             "--visibility",
             "public",
@@ -736,7 +743,13 @@ fn background_upload_and_retry_return_saved_id_when_worker_fails_to_start() {
     let video = write_file(env.home.path(), "idle.mp4", b"idle-video");
 
     let out = env.run_with_env(
-        &["upload", video.to_str().unwrap(), "--background", "--json"],
+        &[
+            "upload",
+            video.to_str().unwrap(),
+            "--api",
+            "--background",
+            "--json",
+        ],
         &[(
             "SPOUT_QUEUE_WORKER_BIN",
             "/nonexistent/spout-missing-worker",
@@ -796,7 +809,13 @@ fn source_snapshot_verification_fails_before_execution_when_file_changes() {
     let video = write_file(env.home.path(), "snap.mp4", b"original-bytes");
 
     let queued = env.run_with_env(
-        &["upload", video.to_str().unwrap(), "--background", "--json"],
+        &[
+            "upload",
+            video.to_str().unwrap(),
+            "--api",
+            "--background",
+            "--json",
+        ],
         &[(
             "SPOUT_QUEUE_WORKER_BIN",
             "/nonexistent/spout-missing-worker",
@@ -894,6 +913,7 @@ fn partial_retry_resumes_from_specific_phase_and_preserves_byte_progress() {
     let fg = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--thumbnail",
         thumb.to_str().unwrap(),
         "--ad-slot",
@@ -1034,6 +1054,7 @@ fn unconfirmed_retry_requires_checked_reconciliation_no_video_and_verified_id() 
             &[
                 "upload",
                 video.to_str().unwrap(),
+                "--api",
                 "--visibility",
                 "unlisted",
                 "--json",
@@ -1150,6 +1171,7 @@ fn blocked_wrong_channel_job_preserves_video_id_and_refuses_retry_and_publish() 
     let out = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--thumbnail",
         thumb.to_str().unwrap(),
         "--visibility",
@@ -1293,6 +1315,7 @@ fn subprocess_cancellation_preserves_existing_video_id_and_allows_resume() {
     let submit_out = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--thumbnail",
         thumb.to_str().unwrap(),
         "--visibility",
@@ -1430,6 +1453,7 @@ fn visibility_retry_succeeds_after_removing_video_and_thumbnail_files() {
     let first = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--thumbnail",
         thumb.to_str().unwrap(),
         "--visibility",
@@ -1495,6 +1519,7 @@ fn thumbnail_retry_symlink_substitution_preserves_partial_and_skips_network() {
     let first = env.run(&[
         "upload",
         video.to_str().unwrap(),
+        "--api",
         "--thumbnail",
         thumb.to_str().unwrap(),
         "--json",
@@ -1608,7 +1633,7 @@ fn auth_worker_early_failures_emit_json_and_unrelated_env_does_not_break_command
     let video = write_file(env.home.path(), "bounds.mp4", b"bounds");
 
     let bad_chunk = env.run_with_env(
-        &["upload", video.to_str().unwrap(), "--json"],
+        &["upload", video.to_str().unwrap(), "--api", "--json"],
         &[("SPOUT_YOUTUBE_CHUNK_SIZE", "999999999999")],
     );
     assert!(!bad_chunk.status.success());
@@ -1620,7 +1645,13 @@ fn auth_worker_early_failures_emit_json_and_unrelated_env_does_not_break_command
     );
 
     let bad_ready_timeout = env.run_with_env(
-        &["upload", video.to_str().unwrap(), "--background", "--json"],
+        &[
+            "upload",
+            video.to_str().unwrap(),
+            "--api",
+            "--background",
+            "--json",
+        ],
         &[("SPOUT_QUEUE_WORKER_READY_TIMEOUT_MS", "0")],
     );
     assert!(!bad_ready_timeout.status.success());
