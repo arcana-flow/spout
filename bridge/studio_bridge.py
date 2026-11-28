@@ -65,6 +65,11 @@ async def main() -> None:
                 if op == "attach":
                     async with asyncio.timeout(STUDIO_OPERATION_TIMEOUT):
                         _ok(await runtime.attach(req))
+                elif op == "check_runtime":
+                    from importlib.metadata import version
+
+                    runtime._import_browser_session()
+                    _ok({"python": sys.executable, "browser_use": version("browser-use")})
                 elif op == "inspect_state":
                     _ok(await runtime.inspect_state(str(req.get("tab_id") or "")))
                 elif op == "execute_action":

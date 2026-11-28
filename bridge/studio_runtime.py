@@ -263,7 +263,7 @@ class StudioBridgeRuntime:
         except Exception as exc:
             raise RuntimeError(
                 "browser-use==0.13.14 is not installed in this Python environment; "
-                f"install with `pip install -r bridge/requirements.txt` ({exc})"
+                f"for slim, install with `python -m pip install --require-hashes -r bridge/requirements.lock` ({exc})"
             ) from exc
         return BrowserSession
 

@@ -2,6 +2,15 @@
 
 Spout is a CLI tool for uploading videos and configuring post-upload settings on YouTube.
 
+## Portable Releases
+
+Extract the archive and run `spout` (or `spout.exe`) directly. Keep the archive contents together. Spout can run from any working directory.
+
+- **`full`** includes the Studio bridge, Python, and its dependencies.
+- **`slim`** includes the executable and `bridge/`. To use Studio, install the locked dependencies into an external Python 3.12 environment and select its Python with `SPOUT_STUDIO_PYTHON` or put it on `PATH`.
+
+Windows x64, Linux x64, macOS Intel, and macOS Apple Silicon each have both variants.
+
 ## Build and Verify
 
 ```sh
@@ -9,6 +18,8 @@ cargo build --locked --release
 ./target/release/spout --version
 ./target/release/spout --help
 ```
+
+For Studio uploads from a source build, set `SPOUT_STUDIO_BRIDGE_SCRIPT` to the absolute path to `bridge/studio_bridge.py`.
 
 ## Local State Directory
 
@@ -27,9 +38,9 @@ $SPOUT_HOME/
 
 By default, `spout upload` uses the YouTube Studio browser workflow ([ADR 0005](docs/adr/0005-youtube-studio-primary-route.md)). Pass `--api` to pin the existing YouTube Data API route (which has no Python, CDP, or model provider dependency).
 
-1. **Install the pinned local Browser Use bridge dependency** (Python 3.11+):
+1. **Prepare the Python environment for `slim` or a source build**. `full` already includes it:
    ```sh
-   pip install -r bridge/requirements.txt   # pins browser-use==0.13.14
+   python -m pip install --require-hashes --only-binary=:all: -r bridge/requirements.lock
    ```
 2. **Enable remote debugging in a running local Chrome or Chromium** and sign in to YouTube Studio. In Chrome 144 or newer, open `chrome://inspect/#remote-debugging`, enable remote debugging, and approve the connection when prompted. For a separate Chrome instance with its own profile, use:
    ```sh
@@ -110,7 +121,7 @@ spout jobs retry <JOB_ID> --verified-video-id <VIDEO_ID> --json
 - `SPOUT_HOME`: Override local state directory.
 - `SPOUT_CDP_URL`: Default local loopback CDP endpoint URL for the Studio route.
 - `SPOUT_CDP_DISCOVERY_URLS`: Comma-separated local loopback CDP endpoints to probe during discovery.
-- `SPOUT_STUDIO_PYTHON`: Override the Python executable used to launch `bridge/studio_bridge.py` (default `python3` on Unix, `python` on Windows).
+- `SPOUT_STUDIO_PYTHON`: Override the Python executable in either variant. `full` defaults to bundled Python. `slim` uses `python3` on Unix or `python` on Windows from `PATH`.
 - `SPOUT_STUDIO_BRIDGE_SCRIPT` / `SPOUT_STUDIO_BRIDGE_BIN`: Override the Studio bridge script or executable path. When relocating the bundled script, copy the entire `bridge/` directory so its runtime and DOM scripts are available.
 - `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio decision model role.
 - `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`: Optional vendor-neutral HTTP endpoint for the bounded Studio recovery model role.

@@ -258,6 +258,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, RuntimeError> {
         Command::Upload(args) => handle_upload(args, json_mode),
         Command::Jobs(jobs_args) => jobs::handle(jobs_args.command, json_mode),
         Command::QueueWorker => handle_queue_worker(),
+        Command::CheckStudioRuntime => {
+            use crate::studio::bridge::StudioBridgeConfig;
+            let data = StudioBridgeConfig::from_env()
+                .and_then(|config| config.spawn()?.check_runtime())
+                .map_err(|err| RuntimeError::InvalidInput(err.to_string()))?;
+            print_json(&data).map_err(RuntimeError::Internal)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

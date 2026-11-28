@@ -1,6 +1,6 @@
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -124,64 +124,58 @@ impl StudioBridgeConfig {
             }
         }
 
-        let python = env::var("SPOUT_STUDIO_PYTHON")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if cfg!(windows) {
-                    "python".to_string()
-                } else {
-                    "python3".to_string()
-                }
-            });
-
+        let exe = env::current_exe().map_err(|err| {
+            BridgeError::LaunchFailed(format!("cannot locate Spout executable: {err}"))
+        })?;
+        let root = exe.parent().ok_or_else(|| {
+            BridgeError::LaunchFailed("cannot locate Spout executable directory".to_string())
+        })?;
+        let bridge_dir = root.join("bridge");
         let script = match env::var("SPOUT_STUDIO_BRIDGE_SCRIPT") {
-            Ok(s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
-            _ => locate_default_bridge_script()?,
+            Ok(path) if !path.trim().is_empty() => PathBuf::from(path.trim()),
+            _ => bridge_dir.join("studio_bridge.py"),
         };
+        if !script.is_file() {
+            return Err(BridgeError::LaunchFailed(format!(
+                "missing Studio bridge script {}; extract the complete archive or set SPOUT_STUDIO_BRIDGE_SCRIPT",
+                script.display()
+            )));
+        }
 
-        Ok(Self {
-            program: PathBuf::from(python),
-            args: vec![script.to_string_lossy().into_owned()],
-        })
+        let explicit = env::var("SPOUT_STUDIO_PYTHON").ok();
+        let full = bridge_dir.join("full-runtime").exists();
+        let (program, mut args) = if let Some(path) = explicit
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            (PathBuf::from(path), Vec::new())
+        } else if full {
+            let python = root.join(if cfg!(windows) {
+                "python/python.exe"
+            } else {
+                "python/bin/python3"
+            });
+            if !python.is_file() {
+                return Err(BridgeError::LaunchFailed(format!(
+                    "missing bundled Python at {}; extract the complete full archive",
+                    python.display()
+                )));
+            }
+            (python, vec!["-E".to_string(), "-s".to_string()])
+        } else {
+            (
+                PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+                Vec::new(),
+            )
+        };
+        args.push(script.to_string_lossy().into_owned());
+        Ok(Self { program, args })
     }
 
     pub fn spawn(&self) -> Result<ProcessStudioBridge, BridgeError> {
         ProcessStudioBridge::spawn(self)
     }
-}
-
-fn locate_default_bridge_script() -> Result<PathBuf, BridgeError> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        candidates.push(parent.join("bridge").join("studio_bridge.py"));
-        if let Some(grand) = parent.parent() {
-            candidates.push(grand.join("bridge").join("studio_bridge.py"));
-        }
-        if let Some(great) = parent.parent().and_then(Path::parent) {
-            candidates.push(great.join("bridge").join("studio_bridge.py"));
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("bridge").join("studio_bridge.py"));
-    }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("bridge")
-            .join("studio_bridge.py"),
-    );
-
-    for path in candidates {
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    Err(BridgeError::LaunchFailed(
-        "could not locate bridge/studio_bridge.py; set SPOUT_STUDIO_BRIDGE_SCRIPT or SPOUT_STUDIO_BRIDGE_BIN".to_string(),
-    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,6 +330,10 @@ impl ProcessStudioBridge {
     fn call(&mut self, request: &Value) -> Result<Value, BridgeError> {
         let timeout = env_duration_ms("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", DEFAULT_BRIDGE_TIMEOUT);
         self.call_with_timeout(request, timeout, &mut || false)
+    }
+
+    pub(crate) fn check_runtime(&mut self) -> Result<Value, BridgeError> {
+        self.call_readonly(&json!({"op": "check_runtime"}))
     }
 
     fn call_readonly(&mut self, request: &Value) -> Result<Value, BridgeError> {

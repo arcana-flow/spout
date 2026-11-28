@@ -72,7 +72,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       BINARY: ${{ matrix.binary }}
       TAG: ${{ github.ref_name }}
-      ARCHIVE: spout-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.extension }}
+      ARCHIVE_PREFIX: spout-${{ github.ref_name }}-${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -84,6 +84,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Build and smoke-test
         shell: bash
         run: |
@@ -93,22 +96,15 @@ jobs:
           [[ "${version%$'\r'}" == "spout ${TAG#v}" ]]
           help=$("$bin" --help)
           grep -qF 'Usage: spout' <<< "$help"
-      - name: Package Unix binary
-        if: runner.os != 'Windows'
+      - name: Package and verify portable archives
         shell: bash
         run: |
-          mkdir -p dist
-          tar -czf "dist/$ARCHIVE" -C "target/$TARGET/release" "$BINARY"
-      - name: Package Windows binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Compress-Archive -LiteralPath "target/$env:TARGET/release/$env:BINARY" -DestinationPath "dist/$env:ARCHIVE" -Force
+          python .github/scripts/package_release.py --target "$TARGET" \
+            --binary "target/$TARGET/release/$BINARY" --archive-prefix "dist/$ARCHIVE_PREFIX"
       - uses: actions/upload-artifact@v7
         with:
           name: spout-${{ matrix.platform }}
-          path: dist/${{ env.ARCHIVE }}
+          path: dist/${{ env.ARCHIVE_PREFIX }}-*.${{ matrix.extension }}
           if-no-files-found: error
           overwrite: true
 
@@ -149,12 +145,15 @@ jobs:
           }
 
           verify_tag
-          assets=(
-            "spout-$TAG-linux-x86_64.tar.gz"
-            "spout-$TAG-macos-x86_64.tar.gz"
-            "spout-$TAG-macos-aarch64.tar.gz"
-            "spout-$TAG-windows-x86_64.zip"
-          )
+          assets=()
+          for variant in full slim; do
+            assets+=(
+              "spout-$TAG-linux-x86_64-$variant.tar.gz"
+              "spout-$TAG-macos-x86_64-$variant.tar.gz"
+              "spout-$TAG-macos-aarch64-$variant.tar.gz"
+              "spout-$TAG-windows-x86_64-$variant.zip"
+            )
+          done
           sha256sum "${assets[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
           assets+=(SHA256SUMS)

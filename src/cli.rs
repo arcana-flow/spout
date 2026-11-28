@@ -37,6 +37,8 @@ pub enum Command {
     /// Internal detached background upload queue worker.
     #[command(name = "_queue-worker", hide = true)]
     QueueWorker,
+    #[command(name = "_check-studio-runtime", hide = true)]
+    CheckStudioRuntime,
 }
 
 /// Arguments for the internal `_auth-worker` command.
