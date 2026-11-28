@@ -88,7 +88,7 @@ class FakeElement {
       global.__onAddMidroll && global.__onAddMidroll();
     }
     if (this.attrs['data-on-click'] === 'close_midroll_editor') {
-      root.children = root.children.filter(c => c.id !== 'ad-break-timestamp-input');
+      root.children = root.children.filter(c => c.id !== 'midroll-editor');
     }
     if (this.attrs['data-on-click'] === 'close_dialog') {
       global.__onCloseDialog && global.__onCloseDialog();
@@ -197,7 +197,7 @@ global.__onAddMidroll = () => {
   const inp = root.querySelector('#ad-break-timestamp-input');
   if (inp) {
     midrollsRecorded.push(inp.value);
-    root.children.push(new FakeElement({ tag: 'YTCP-AD-BREAK-ROW', attrs: { 'data-ad-break-timestamp': inp.value } }));
+    inp.parentElement.children.push(new FakeElement({ tag: 'YTCP-AD-BREAK-ROW', attrs: { 'data-ad-break-timestamp': inp.value } }));
   }
 };
 global.__onConfirmReceipt = () => {

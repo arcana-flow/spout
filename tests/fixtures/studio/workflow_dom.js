@@ -457,13 +457,17 @@ const buildNodes = () => {
             checked: state.branch_selected === 'auto_midrolls' });
         }
         if (state.midroll_modal_ticks >= 2 && !state.midrolls_saved) {
+          const editorChildren = [];
           for (const slot of state.midrolls_added) {
-            dlgChildren.push({ tag: 'YTCP-AD-BREAK-ROW', attrs: { 'data-ad-break-timestamp': slot } });
+            editorChildren.push({ tag: 'YTCP-AD-BREAK-ROW', attrs: { 'data-ad-break-timestamp': slot } });
           }
-          dlgChildren.push({ tag: 'INPUT', id: 'ad-break-timestamp-input', value: state.midroll_input || '' });
-          dlgChildren.push({ tag: 'YTCP-CHECKBOX-LIT', id: 'auto-midrolls-checkbox', checked: true });
-          dlgChildren.push({ tag: 'YTCP-BUTTON', id: 'add-ad-break-button', attrs: { 'data-hook': 'add_midroll' }, text: 'Add break' });
-          dlgChildren.push({ tag: 'YTCP-BUTTON', id: 'save-midrolls-button', attrs: { 'data-hook': 'save_midrolls' }, text: 'Continue' });
+          editorChildren.push(
+            { tag: 'INPUT', id: 'ad-break-timestamp-input', value: state.midroll_input || '' },
+            { tag: 'YTCP-CHECKBOX-LIT', id: 'auto-midrolls-checkbox', checked: true },
+            { tag: 'YTCP-BUTTON', id: 'add-ad-break-button', attrs: { 'data-hook': 'add_midroll' }, text: 'Add break' },
+            { tag: 'YTCP-BUTTON', id: 'save-midrolls-button', attrs: { 'data-hook': 'save_midrolls' }, text: 'Continue' }
+          );
+          dlgChildren.push({ tag: 'DIV', attrs: { role: 'dialog', 'aria-label': 'Mid-roll ad slots' }, children: editorChildren });
         }
         dlgChildren.push({
           tag: 'YTCP-BUTTON',

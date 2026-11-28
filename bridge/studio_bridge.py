@@ -24,7 +24,7 @@ def _err(code: str, message: str) -> None:
 
 
 async def main() -> None:
-    from studio_runtime import STUDIO_OPERATION_TIMEOUT, StudioActionCancelled, StudioBridgeRuntime
+    from studio_runtime import STUDIO_BRIDGE_TIMEOUT, StudioActionCancelled, StudioBridgeRuntime
 
     runtime = StudioBridgeRuntime()
     requests = asyncio.Queue()
@@ -63,7 +63,7 @@ async def main() -> None:
             runtime.cancel_event = cancel_event
             try:
                 if op == "attach":
-                    async with asyncio.timeout(STUDIO_OPERATION_TIMEOUT):
+                    async with asyncio.timeout(STUDIO_BRIDGE_TIMEOUT):
                         _ok(await runtime.attach(req))
                 elif op == "check_runtime":
                     from importlib.metadata import version
@@ -73,7 +73,7 @@ async def main() -> None:
                 elif op == "inspect_state":
                     _ok(await runtime.inspect_state(str(req.get("tab_id") or "")))
                 elif op == "execute_action":
-                    async with asyncio.timeout(STUDIO_OPERATION_TIMEOUT):
+                    async with asyncio.timeout(STUDIO_BRIDGE_TIMEOUT):
                         _ok(
                             await runtime.execute_action(
                                 str(req.get("tab_id") or ""),

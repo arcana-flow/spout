@@ -41,6 +41,8 @@ from urllib.parse import urlparse
 
 
 STUDIO_OPERATION_TIMEOUT = 600
+STUDIO_BRIDGE_TIMEOUT = STUDIO_OPERATION_TIMEOUT + 30
+CDP_CONNECT_TIMEOUT = 15
 STUDIO_ORIGIN = "https://studio.youtube.com"
 ALLOWED_CDP_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{1,62}$")
@@ -294,14 +296,28 @@ class StudioBridgeRuntime:
         # without launching a browser process, and stop() keeps browser and tabs alive.
         session = BrowserSession(cdp_url=valid_url, keep_alive=True)
         try:
-            await session.start()
-        except asyncio.CancelledError:
+            async with asyncio.timeout(CDP_CONNECT_TIMEOUT):
+                if self.cancel_event is None:
+                    await session.start()
+                else:
+                    start = asyncio.create_task(session.start())
+                    cancel = asyncio.create_task(self.cancel_event.wait())
+                    try:
+                        await asyncio.wait((start, cancel), return_when=asyncio.FIRST_COMPLETED)
+                        self._check_cancelled()
+                        await start
+                    finally:
+                        for task in (start, cancel):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(start, cancel, return_exceptions=True)
+        except (asyncio.CancelledError, StudioActionCancelled):
             await self._cleanup_failed_session(session)
             raise
         except Exception as exc:
             await self._cleanup_failed_session(session)
             msg = str(exc)
-            if "timed out during opening handshake" in msg or "opening handshake" in msg:
+            if isinstance(exc, TimeoutError) or "opening handshake" in msg:
                 raise ConnectionError(
                     f"CDP WebSocket handshake timed out for {valid_url}; Chrome may be waiting for user approval in its remote debugging prompt ({msg})"
                 ) from exc
@@ -395,16 +411,16 @@ class StudioBridgeRuntime:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise StudioActionCancelled("Studio action cancelled")
 
-    async def _poll(self, max_polls: int, interval: float):
+    async def _poll(self, max_polls: int, interval: float, *, bounded: bool = False):
         """Yield immediately, then back off to at most five seconds between probes."""
-        deadline = asyncio.get_running_loop().time() + STUDIO_OPERATION_TIMEOUT
+        deadline = asyncio.get_running_loop().time() + (10 if bounded else STUDIO_OPERATION_TIMEOUT)
         delay = max(interval, 0.001)
         attempt = 0
         while True:
             self._check_cancelled()
             yield attempt
             attempt += 1
-            if self._use_poll_counts and attempt >= max_polls:
+            if (bounded or self._use_poll_counts) and attempt >= max_polls:
                 return
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
@@ -431,7 +447,8 @@ class StudioBridgeRuntime:
         exact channel verification or invents a channel ID."""
         max_ready_polls = max(1, min(40, self._details_max_polls))
         last_url = ""
-        async for _ in self._poll(max_ready_polls, self._details_poll_interval):
+        settled_empty_polls = 0
+        async for _ in self._poll(max_ready_polls, self._details_poll_interval, bounded=True):
             try:
                 cur_url = (await page.get_url()) or ""
                 if cur_url:
@@ -445,7 +462,13 @@ class StudioBridgeRuntime:
                     or obs.get("verification_required")
                 ):
                     return last_url or fallback_url
-            except ConnectionError:
+                if urlparse(last_url).scheme in ("http", "https"):
+                    settled_empty_polls += 1
+                    if settled_empty_polls >= 4:
+                        return last_url
+                else:
+                    settled_empty_polls = 0
+            except (ConnectionError, StudioActionCancelled):
                 raise
             except Exception:
                 # Transient mid-navigation evaluation error while new tab is loading.
@@ -940,7 +963,7 @@ class StudioBridgeRuntime:
                     return obs_after
                 if prev_draft_id and not obs_after.get("draft_video_id") and obs_after.get("wizard_step") is None:
                     row_polls = max(1, min(12, self._details_max_polls))
-                    async for _ in self._poll(row_polls, self._details_poll_interval):
+                    async for _ in self._poll(row_polls, self._details_poll_interval, bounded=True):
                         try:
                             list_data = await self._eval_json(page, INSPECT_CHANNEL_VIDEOS_JS)
                             rows = list_data.get("rows") or []

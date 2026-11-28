@@ -44,19 +44,24 @@
         el && (el.hasAttribute("checked") || el.getAttribute("aria-checked") === "true" || el.checked === true)
     );
     const isUsable = (el) => Boolean(el && !isNav(el) && isVisible(el) && !isDisabled(el));
+    const midrollDialogLabels = ["mid-roll ad slots", "插播广告时段", "插播广告位", "插播廣告時段", "片中廣告時段"];
     const midrollDialog = () => [...document.querySelectorAll('[role="dialog"], dialog, tp-yt-paper-dialog')]
         .find(el => isVisible(el) && (
-            norm(el.getAttribute("aria-label")) === "mid-roll ad slots"
-            || norm(document.getElementById?.(el.getAttribute("aria-labelledby"))?.textContent) === "mid-roll ad slots"
+            midrollDialogLabels.includes(norm(el.getAttribute("aria-label")))
+            || midrollDialogLabels.includes(norm(document.getElementById?.(el.getAttribute("aria-labelledby"))?.textContent))
             || [...el.querySelectorAll('h1, h2, h3, [role="heading"]')]
-                .some(heading => norm(heading.textContent) === "mid-roll ad slots" && isVisible(heading))
+                .some(heading => midrollDialogLabels.includes(norm(heading.textContent)) && isVisible(heading))
         ));
     const midrollsIneligible = () => {
         const dialog = document.querySelector("ytcp-uploads-dialog");
         if (!isWizardDialogVisible(dialog)) return false;
-        return Array.from(dialog.querySelectorAll("*")).some(el =>
-            norm(el.textContent) === "only videos longer than 8 minutes are eligible for mid-roll ads during video"
-            && isVisible(el));
+        return Array.from(dialog.querySelectorAll("*")).some(el => {
+            const message = norm(el.textContent);
+            return (message === "only videos longer than 8 minutes are eligible for mid-roll ads during video"
+                || /^(?=[^。！？.]*8\s*分[钟鐘])(?=[^。！？.]*[广廣]告)(?:只[有能]|僅有|僅限|仅有|仅限)[^。！？.]{1,95}[。.]?$/.test(message)
+                && /插播|片中|中插/.test(message) && /超过|超過|以上|至少|達到|达到/.test(message))
+                && isVisible(el);
+        });
     };
     const isFilePickerReady = () => {
         const inputs = document.querySelectorAll(

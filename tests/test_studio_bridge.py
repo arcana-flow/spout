@@ -27,6 +27,52 @@ import studio_runtime  # noqa: E402
 
 
 class StudioPollingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_handshake_timeout_and_cancel_clean_up_session(self) -> None:
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                started = asyncio.Event()
+                stopped = asyncio.Event()
+
+                class HungSession:
+                    def __init__(self, **kwargs):
+                        pass
+
+                    async def start(self):
+                        started.set()
+                        try:
+                            await asyncio.Future()
+                        finally:
+                            stopped.set()
+
+                runtime = studio_runtime.StudioBridgeRuntime(browser_session_cls=HungSession)
+                runtime.cancel_event = asyncio.Event()
+                with patch.object(studio_runtime, "CDP_CONNECT_TIMEOUT", 1 if cancel else 0.05):
+                    task = asyncio.create_task(runtime._ensure_session("http://127.0.0.1:9222"))
+                    await started.wait()
+                    if cancel:
+                        runtime.cancel_event.set()
+                    expected = studio_runtime.StudioActionCancelled if cancel else ConnectionError
+                    with self.assertRaises(expected):
+                        await task
+                self.assertTrue(stopped.is_set())
+                self.assertIsNone(runtime.session)
+
+    async def test_attach_readiness_exits_for_settled_page_without_channel(self) -> None:
+        class UnidentifiedPage:
+            async def get_url(self):
+                return "https://studio.youtube.com/"
+
+        runtime = studio_runtime.StudioBridgeRuntime()
+        from unittest.mock import AsyncMock
+
+        with (
+            patch.object(runtime, "inspect_state", new_callable=AsyncMock, return_value={}) as inspect,
+            patch.object(asyncio, "sleep", new_callable=AsyncMock),
+        ):
+            url = await runtime._wait_for_new_tab_channel_or_gate(UnidentifiedPage(), "tab", "")
+        self.assertEqual(url, "https://studio.youtube.com/")
+        self.assertEqual(inspect.await_count, 4)
+
     async def test_cancel_wakes_active_poll(self) -> None:
         runtime = studio_runtime.StudioBridgeRuntime()
         runtime.cancel_event = asyncio.Event()
@@ -55,9 +101,11 @@ class StudioPollingTest(unittest.IsolatedAsyncioTestCase):
             patch.object(asyncio, "sleep", side_effect=sleep),
         ):
             probes = [attempt async for attempt in runtime._poll(2, 0.5)]
+            short_probes = [attempt async for attempt in runtime._poll(2, 0.5, bounded=True)]
 
         self.assertEqual(probes, [0, 1, 2, 3, 4, 5])
-        self.assertEqual(delays, [0.5, 1, 2, 4, 5, 2.5])
+        self.assertEqual(short_probes, [0, 1])
+        self.assertEqual(delays, [0.5, 1, 2, 4, 5, 2.5, 0.5])
 
 
 NODE_DOM_RUNNER = (REPO_ROOT / "tests" / "fixtures" / "studio" / "observation_dom.js").read_text(encoding="utf-8")
@@ -240,10 +288,13 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 {"tag": "YTCP-BUTTON", "id": "save-button", "attrs": {"label": "Done"}},
                 {"tag": "DIV", "id": "auto-midrolls-radio", "text": "Automatic mid-rolls"},
                 {"tag": "BUTTON", "id": "manage-midrolls-button", "text": "Manage mid-rolls"},
-                {"tag": "INPUT", "id": "ad-break-timestamp-input"},
-                {"tag": "YTCP-CHECKBOX-LIT", "id": "auto-midrolls-checkbox"},
-                {"tag": "BUTTON", "id": "add-ad-break-button", "attrs": {"data-on-click": "record_midroll"}},
-                {"tag": "BUTTON", "id": "save-midrolls-button", "attrs": {"data-on-click": "close_midroll_editor"}},
+                {"tag": "BUTTON", "id": "continue-button"},
+                {"tag": "DIV", "id": "midroll-editor", "attrs": {"role": "dialog", "aria-label": "插播广告时段"}, "children": [
+                    {"tag": "INPUT", "id": "ad-break-timestamp-input"},
+                    {"tag": "YTCP-CHECKBOX-LIT", "id": "auto-midrolls-checkbox"},
+                    {"tag": "BUTTON", "id": "add-ad-break-button", "attrs": {"data-on-click": "record_midroll"}},
+                    {"tag": "BUTTON", "text": "继续", "attrs": {"data-on-click": "close_midroll_editor"}},
+                ]},
                 {"tag": "YTCP-CHECKBOX-LIT", "id": "none-of-the-above"},
                 {"tag": "BUTTON", "id": "submit-questionnaire-button"},
                 {"tag": "TP-YT-PAPER-RADIO-BUTTON", "id": "schedule-radio-button", "attrs": {"name": "SCHEDULE"}},
@@ -298,7 +349,11 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
 
             # Clicking Add without an accepted editor row must never complete monetization.
             page = sess.pages[0]
-            add = next(node for node in page.dom_state["nodes"] if node["id"] == "add-ad-break-button")
+            def add_button():
+                editor = next(node for node in page.dom_state["nodes"] if node["id"] == "midroll-editor")
+                return next(node for node in editor["children"] if node["id"] == "add-ad-break-button")
+
+            add = add_button()
             add["attrs"].pop("data-on-click")
             with self.assertRaisesRegex(RuntimeError, "did not confirm ad break"):
                 await rt.execute_action(
@@ -306,7 +361,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     {"kind": "configure_monetization", "enable_ads": True, "ad_slots": [45]},
                 )
             self.assertEqual(page.midrolls_recorded, [])
-            next(node for node in page.dom_state["nodes"] if node["id"] == "add-ad-break-button")["attrs"]["data-on-click"] = "record_midroll"
+            add_button()["attrs"]["data-on-click"] = "record_midroll"
 
             # Monetization action configures manual mid-roll positions!
             await rt.execute_action(
@@ -320,6 +375,10 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 },
             )
             self.assertEqual(sess.pages[0].midrolls_recorded, ["00:00:45:00", "00:02:05:00"])
+            with self.assertRaisesRegex(RuntimeError, "mid-roll editor dialog is not visible"):
+                await rt._run_required_js(page, studio_runtime.ADS_EDIT_MIDROLL_SLOTS_JS, "save", "")
+            decoy = next(node for node in page.dom_state["nodes"] if node["id"] == "continue-button")
+            self.assertEqual(decoy["clicks"], 0)
 
             # Clicking Submit alone does not confirm the questionnaire.
             with self.assertRaisesRegex(RuntimeError, 'did not confirm "Safe for ads"'):
@@ -1261,7 +1320,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     if state["midroll_ineligible"]:
                         children.append({
                             "tag": "DIV",
-                            "text": "Only videos longer than 8 minutes are eligible for mid-roll ads during video",
+                            "text": "只有时长超过 8 分钟的视频才能插播广告。",
                         })
                     if state["midroll_modal_ticks"] >= 2 and not state["midrolls_saved"]:
                         children.append({

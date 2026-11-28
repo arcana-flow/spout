@@ -14,7 +14,7 @@ use super::validator::{StudioAction, is_valid_tab_id, sanitize_untrusted_text};
 use super::{EvidenceReport, LiveStatusReport, PageObservation};
 
 // Give Python's ten-minute Studio operation deadline time to return its error.
-const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(610);
+const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(640);
 const DEFAULT_READONLY_TIMEOUT: Duration = Duration::from_secs(20);
 const DETACH_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
