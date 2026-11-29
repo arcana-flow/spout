@@ -217,6 +217,14 @@ impl ProcessStudioBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         let mut child = cmd.spawn().map_err(|err| {
             BridgeError::LaunchFailed(format!(
                 "could not start studio bridge '{}': {err}",
