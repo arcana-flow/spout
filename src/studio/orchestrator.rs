@@ -7,7 +7,7 @@ use crate::upload;
 use super::bridge::{BridgeError, StudioBridge};
 use super::models::StudioModels;
 use super::schedule::{format_utc_rfc3339, verify_displayed_schedule};
-use super::validator::{StudioAction, validate_action};
+use super::validator::{StudioAction, sanitize_untrusted_text, validate_action};
 use super::{
     PauseReason, StudioCheckpoint, StudioHooks, StudioIntent, StudioOutcome, StudioPhase,
     StudioReceipt,
@@ -558,6 +558,65 @@ pub fn run_studio_upload(
                 return *outcome;
             }
         };
+        if state
+            .dialog_message
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            let _ = match run_step(
+                "open_upload_wizard",
+                StudioAction::OpenUploadWizard,
+                &tab_id,
+                intent,
+                state,
+                &mut checkpoint,
+                &creation,
+                bridge,
+                models,
+                hooks,
+            ) {
+                Ok(obs) => obs,
+                Err(outcome) => {
+                    let _ = bridge.detach_keep_alive();
+                    return *outcome;
+                }
+            };
+            state = match inspect_and_check_gate(
+                &tab_id,
+                intent,
+                &mut checkpoint,
+                &creation,
+                bridge,
+                hooks,
+            ) {
+                Ok(obs) => obs,
+                Err(outcome) => {
+                    let _ = bridge.detach_keep_alive();
+                    return *outcome;
+                }
+            };
+            if let Some(dialog) = state
+                .dialog_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let clean_dialog = sanitize_untrusted_text(dialog, 200);
+                let outcome = pause_job(
+                    &mut checkpoint,
+                    PauseReason::UserActionRequired {
+                        detail: clean_dialog.clone(),
+                    },
+                    format!(
+                        "Studio blocked by modal dialog before selecting video file: {clean_dialog}; resolve it in the browser and run `spout jobs retry <JOB_ID>`"
+                    ),
+                    hooks,
+                );
+                let _ = bridge.detach_keep_alive();
+                return outcome;
+            }
+        }
         let select_action = StudioAction::SelectVideoFile {
             path: intent.video_path.clone(),
         };

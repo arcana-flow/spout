@@ -139,6 +139,25 @@ pub(super) fn run_step(
                 // Refresh state before invoking general-purpose recovery model.
                 state =
                     inspect_and_check_gate(tab_id, intent, checkpoint, creation, bridge, hooks)?;
+                if !models.has_general_model()
+                    && let Some(dialog) = state
+                        .dialog_message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let clean_dialog = sanitize_untrusted_text(dialog, 200);
+                    return Err(Box::new(pause_job(
+                        checkpoint,
+                        PauseReason::UserActionRequired {
+                            detail: clean_dialog.clone(),
+                        },
+                        format!(
+                            "Studio blocked by modal dialog at '{step_name}': {clean_dialog}; resolve it in the browser and run `spout jobs retry <JOB_ID>`"
+                        ),
+                        hooks,
+                    )));
+                }
                 let proposal = models
                     .propose_recovery(
                         step_name,

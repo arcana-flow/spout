@@ -596,7 +596,33 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 ]},
             ],
         }
-        factory = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", live_dom))
+        class LiveZhPage(NodeBackedPage):
+            async def evaluate(self, js: str, *args: Any) -> str:
+                if "postFileTransitionReady" in js and self.uploaded_files:
+                    for node in self.dom_state.get("nodes", []):
+                        if str(node.get("tag", "")).upper() == "YTCP-UPLOADS-DIALOG":
+                            node["children"] = [
+                                {
+                                    "tag": "DIV",
+                                    "id": "textbox",
+                                    "attrs": {
+                                        "contenteditable": "true",
+                                        "role": "textbox",
+                                        "aria-disabled": "false",
+                                        "aria-label": "标题",
+                                    },
+                                    "text": "test",
+                                },
+                                {
+                                    "tag": "A",
+                                    "id": "video-link",
+                                    "attrs": {"href": "https://youtu.be/vid_zh_live_1"},
+                                    "text": "https://youtu.be/vid_zh_live_1",
+                                },
+                            ]
+                return await super().evaluate(js, *args)
+
+        factory = FakeBrowserSessionFactory(lambda url, idx: LiveZhPage(f"target_{idx}", live_dom))
         rt = studio_runtime.StudioBridgeRuntime(
             browser_session_cls=factory,
             wizard_poll_interval=0.0,
@@ -1633,6 +1659,107 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 "video_id": "CHnisneggDE",
             })
             self.assertEqual(live_draft["publish_state"], "draft")
+            await rt.detach()
+
+        self._run(scenario())
+
+    def test_timeout_constants_and_blocking_modal_fail_fast_and_dismiss(self) -> None:
+        self.assertEqual(studio_runtime.STUDIO_OPERATION_TIMEOUT, 180)
+        self.assertEqual(studio_runtime.STUDIO_UI_WAIT_TIMEOUT, 30)
+        self.assertEqual(studio_runtime.STUDIO_BRIDGE_TIMEOUT, 210)
+
+        if not shutil.which("node"):
+            self.skipTest("node is required to execute real bridge JS snippets")
+
+        modal_dom = {
+            "url": "https://studio.youtube.com/channel/UC_MODAL_1/videos/upload",
+            "ytcfgChannelId": "UC_MODAL_1",
+            "nodes": [
+                {
+                    "tag": "YTCP-UPLOADS-DIALOG",
+                    "children": [
+                        {"tag": "INPUT", "attrs": {"type": "file", "name": "Filedata"}},
+                    ],
+                },
+                {
+                    "tag": "TP-YT-PAPER-DIALOG",
+                    "attrs": {"opened": ""},
+                    "innerText": "大功告成\n你已经可以使用此功能。\n请尝试刷新页面。\n知道了",
+                    "children": [
+                        {
+                            "tag": "YTCP-BUTTON",
+                            "text": "知道了",
+                            "attrs": {"data-on-click": "dismiss_parent_dialog"},
+                        },
+                    ],
+                },
+            ],
+        }
+        factory = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", modal_dom))
+        rt = studio_runtime.StudioBridgeRuntime(
+            browser_session_cls=factory,
+            wizard_poll_interval=0.0,
+            wizard_max_polls=3,
+            details_poll_interval=0.0,
+            details_max_polls=3,
+        )
+
+        async def scenario():
+            attached = await rt.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_MODAL_1"})
+            tab_id = attached["tab_id"]
+
+            obs = await rt.inspect_state(tab_id)
+            self.assertIn("大功告成", obs["dialog_message"])
+
+            # 1) open_upload_wizard MUST fail fast when a blocking modal overlays the picker.
+            with self.assertRaisesRegex(RuntimeError, "blocking modal dialog.*大功告成"):
+                await rt.execute_action(tab_id, "UC_MODAL_1", {"kind": "open_upload_wizard"})
+
+            # 2) _wait_for_post_file_transition MUST fail fast on blocking modal instead of waiting.
+            page = factory.created_sessions[0].pages[0]
+            with self.assertRaisesRegex(RuntimeError, "blocking modal dialog.*大功告成"):
+                await rt._wait_for_post_file_transition(page)
+
+            # 3) dismiss_dialog clicks "知道了" (and "Got it") button via used_button=True.
+            res = await rt._eval_json(page, studio_runtime.WIZARD_DISMISS_DIALOG_JS)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["used_button"])
+            self.assertEqual(page.dom_state["nodes"][1]["children"][0]["clicks"], 1)
+
+            # Also verify English "Got it" button.
+            page.dom_state["nodes"][1] = {
+                "tag": "TP-YT-PAPER-DIALOG",
+                "attrs": {"aria-modal": "true"},
+                "innerText": "You're all set. Try refreshing the page. Got it",
+                "children": [
+                    {"tag": "BUTTON", "text": "Got it"},
+                ],
+            }
+            res_en = await rt._eval_json(page, studio_runtime.WIZARD_DISMISS_DIALOG_JS)
+            self.assertTrue(res_en["ok"])
+            self.assertTrue(res_en["used_button"])
+            self.assertEqual(page.dom_state["nodes"][1]["children"][0]["clicks"], 1)
+
+            # 4) Remove modal, keep picker stuck without Details transition -> MUST raise RuntimeError on timeout!
+            page.dom_state["nodes"].pop(1)
+            with self.assertRaisesRegex(RuntimeError, "did not transition to Details"):
+                await rt._wait_for_post_file_transition(page)
+
+            # 5) navigate_studio on same URL triggers reload/navigation and waits for hydration.
+            reloaded = {"count": 0}
+
+            async def fake_reload():
+                reloaded["count"] += 1
+
+            page.reload = fake_reload  # type: ignore[attr-defined]
+            nav_obs = await rt.execute_action(
+                tab_id,
+                "UC_MODAL_1",
+                {"kind": "navigate_studio", "url": "https://studio.youtube.com/channel/UC_MODAL_1/videos/upload"},
+            )
+            self.assertEqual(reloaded["count"], 1)
+            self.assertEqual(nav_obs["active_channel_id"], "UC_MODAL_1")
+
             await rt.detach()
 
         self._run(scenario())

@@ -280,6 +280,12 @@ for raw in sys.stdin:
             ok(make_obs(sc))
             continue
 
+        if kind == "navigate_studio":
+            sc["dialog_message"] = None
+            save_scenario(sc)
+            ok(make_obs(sc))
+            continue
+
         if kind == "open_upload_wizard":
             sc["wizard_step"] = "upload"
             sc["upload_percent"] = 10
@@ -867,6 +873,135 @@ fn studio_general_model_recovers_from_unexpected_modal_and_rejects_prompt_inject
             .iter()
             .any(|r| r["op"] == "execute_action" && r["action"]["kind"] == "navigate_studio"),
         "rejected evil action must never reach the browser bridge"
+    );
+}
+
+#[test]
+fn studio_blocking_modal_at_open_wizard_recovers_with_model_or_pauses_without_model() {
+    let cdp = FakeHttpServer::cdp_version_server("Chromium/130");
+
+    // 1) With general recovery model configured (proposing navigate_studio to refresh):
+    //    recovers cleanly before selecting file and completes upload without stale Unconfirmed block.
+    let refresh_general = FakeHttpServer::start(Arc::new(|method, target, body| {
+        assert_eq!((method, target), ("POST", "/v1/chat/completions"));
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let sys = req["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.contains("navigate_studio"));
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": {
+                        "content": json!({
+                            "diagnosis": "Feature rollout modal asks to refresh the page",
+                            "action": {
+                                "kind": "navigate_studio",
+                                "url": "https://studio.youtube.com/channel/UC_MODAL_REC/videos/upload"
+                            }
+                        }).to_string()
+                    }
+                }]
+            })
+            .to_string(),
+        )
+    }));
+    let refresh_general_url = format!("{}/v1/chat/completions", refresh_general.base_url);
+    let rec_fixture = StudioFixture::new(json!({
+        "active_channel_id": "UC_MODAL_REC",
+        "fail_once_on_action": "open_upload_wizard",
+        "fail_dialog_message": "大功告成 你已经可以使用此功能。请尝试刷新页面。 知道了",
+        "receipt_video_id": "vid_modal_rec_1"
+    }));
+    let video1 = rec_fixture.write_asset("modal_rec.mp4", b"modal-rec-bytes");
+    let ok_out = rec_fixture.run(
+        &[
+            "upload",
+            video1.to_str().unwrap(),
+            "--channel",
+            "UC_MODAL_REC",
+            "--cdp-url",
+            &cdp.base_url,
+            "--json",
+        ],
+        &[("SPOUT_GENERAL_MODEL_URL", &refresh_general_url)],
+    );
+    assert!(ok_out.status.success(), "{:?}", String::from_utf8_lossy(&ok_out.stderr));
+    let ok_view = parse_single_json(&ok_out.stdout);
+    assert_eq!(ok_view["job"]["status"], "succeeded");
+    assert_eq!(ok_view["video_id"], "vid_modal_rec_1");
+    assert_eq!(refresh_general.requests().len(), 1);
+    assert!(
+        rec_fixture
+            .logged_requests()
+            .iter()
+            .any(|r| r["op"] == "execute_action" && r["action"]["kind"] == "navigate_studio")
+    );
+
+    // 2) Without general recovery model: blocking modal on open_upload_wizard pauses with UserActionRequired
+    //    (preserving CreationState::None so user can resolve and retry).
+    let pause_fixture = StudioFixture::new(json!({
+        "active_channel_id": "UC_MODAL_PAUSE",
+        "fail_once_on_action": "open_upload_wizard",
+        "fail_dialog_message": "大功告成 你已经可以使用此功能。请尝试刷新页面。 知道了"
+    }));
+    let video2 = pause_fixture.write_asset("modal_pause.mp4", b"modal-pause-bytes");
+    let pause_out = pause_fixture.run(
+        &[
+            "upload",
+            video2.to_str().unwrap(),
+            "--channel",
+            "UC_MODAL_PAUSE",
+            "--cdp-url",
+            &cdp.base_url,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!pause_out.status.success());
+    let pause_view = parse_single_json(&pause_out.stdout);
+    assert_eq!(pause_view["job"]["status"], "paused");
+    assert_eq!(pause_view["pause_reason"]["kind"], "user_action_required");
+    assert!(
+        pause_view["pause_reason"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("大功告成")
+    );
+    assert_eq!(pause_view["job"]["creation"]["state"], "none");
+    assert!(
+        !pause_fixture
+            .logged_requests()
+            .iter()
+            .any(|r| r["op"] == "execute_action" && r["action"]["kind"] == "select_video_file"),
+        "must never proceed to select_video_file while modal is blocking"
+    );
+
+    // 3) Without general recovery model: non-modal ActionFailed still returns Failed.
+    let fail_fixture = StudioFixture::new(json!({
+        "active_channel_id": "UC_MODAL_FAIL",
+        "fail_always_on_action": "open_upload_wizard"
+    }));
+    let video3 = fail_fixture.write_asset("non_modal_fail.mp4", b"fail-bytes");
+    let fail_out = fail_fixture.run(
+        &[
+            "upload",
+            video3.to_str().unwrap(),
+            "--channel",
+            "UC_MODAL_FAIL",
+            "--cdp-url",
+            &cdp.base_url,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!fail_out.status.success());
+    let fail_view = parse_single_json(&fail_out.stdout);
+    assert_eq!(fail_view["job"]["status"], "failed");
+    assert!(
+        fail_view["job"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("SPOUT_GENERAL_MODEL_URL is not configured")
     );
 }
 

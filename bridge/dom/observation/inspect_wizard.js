@@ -308,12 +308,29 @@
     }
 
     let dialogText = null;
-    for (const dlg of document.querySelectorAll('ytcp-dialog[open], tp-yt-paper-dialog[aria-modal="true"]')) {
-        if (dlg === receiptDialog || dlg === wizardRoot) continue;
+    const midrollLabels = ["mid-roll ad slots", "插播广告时段", "插播广告位", "插播廣告時段", "片中廣告時段"];
+    const normDlg = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+    const midrollDlg = [...document.querySelectorAll('[role="dialog"], dialog, tp-yt-paper-dialog')].find(el => {
+        if (!isVisible(el)) return false;
+        const ariaLabel = normDlg(el.getAttribute && el.getAttribute("aria-label"));
+        const labelledById = el.getAttribute && el.getAttribute("aria-labelledby");
+        const labelledByText = labelledById ? normDlg(document.getElementById && document.getElementById(labelledById)?.textContent) : "";
+        if (midrollLabels.includes(ariaLabel) || midrollLabels.includes(labelledByText)) return true;
+        return [...el.querySelectorAll('h1, h2, h3, [role="heading"]')].some(
+            h => midrollLabels.includes(normDlg(h.textContent)) && isVisible(h)
+        );
+    });
+    for (const dlg of document.querySelectorAll(
+        'ytcp-dialog[open], tp-yt-paper-dialog[aria-modal="true"], tp-yt-paper-dialog[opened], [role="dialog"], dialog[open]'
+    )) {
+        if (dlg === receiptDialog || dlg === wizardRoot || dlg === midrollDlg) continue;
         if (receiptDialog && receiptDialog.contains && receiptDialog.contains(dlg)) continue;
         if (wizardRoot && wizardRoot.contains && wizardRoot.contains(dlg) && dlg.id === "dialog") continue;
+        if (midrollDlg && midrollDlg.contains && midrollDlg.contains(dlg)) continue;
+        if (dlg.matches && dlg.matches('ytcp-text-menu, tp-yt-iron-dropdown, [role="menu"], .ytcp-text-menu')) continue;
+        if (dlg.closest && dlg.closest('ytcp-text-menu, tp-yt-iron-dropdown, [role="menu"]')) continue;
         if (isVisible(dlg)) {
-            const txt = (dlg.innerText || "").trim().slice(0, 300);
+            const txt = (dlg.innerText || dlg.textContent || "").trim().slice(0, 300);
             if (txt) {
                 dialogText = txt;
                 break;
