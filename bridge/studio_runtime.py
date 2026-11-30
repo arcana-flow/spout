@@ -223,6 +223,7 @@ PUBLICATION_FILL_SCHEDULE_JS = _load_wizard_script("publication/fill_schedule.js
 PUBLICATION_OPEN_SCHEDULE_JS = _load_wizard_script("publication/open_schedule.js")
 PUBLICATION_SELECT_VISIBILITY_JS = _load_wizard_script("publication/select_visibility.js")
 PUBLICATION_SUBMIT_JS = _load_wizard_script("publication/submit.js")
+PUBLICATION_CONFIRM_PUBLISH_ANYWAY_JS = _load_wizard_script("publication/confirm_publish_anyway.js")
 WIZARD_ADVANCE_JS = _load_wizard_script("wizard/advance.js")
 WIZARD_DISMISS_DIALOG_JS = _load_wizard_script("wizard/dismiss_dialog.js")
 
@@ -991,10 +992,21 @@ class StudioBridgeRuntime:
             #    boundedly for the matching channel video row to transition from draft -> saved
             #    so orchestrator reconciliation sees the settled row without false pending_confirmation.
             max_receipt_polls = min(30, self._details_max_polls)
+            confirmed_publish_anyway = False
             async for _ in self._poll(max_receipt_polls, self._details_poll_interval):
                 obs_after = await self.inspect_state(tab_id)
                 if obs_after.get("receipt_confirmed"):
                     return obs_after
+                if not confirmed_publish_anyway and obs_after.get("dialog_message"):
+                    await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+                    confirm = await self._eval_json(
+                        page,
+                        PUBLICATION_CONFIRM_PUBLISH_ANYWAY_JS,
+                        expected_video_id=expected_video_id,
+                    )
+                    if confirm.get("clicked"):
+                        confirmed_publish_anyway = True
+                        continue
                 if prev_draft_id and not obs_after.get("draft_video_id") and obs_after.get("wizard_step") is None:
                     row_polls = max(1, min(12, self._details_max_polls))
                     async for _ in self._poll(row_polls, self._details_poll_interval, bounded=True):

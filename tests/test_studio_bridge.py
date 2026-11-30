@@ -1764,6 +1764,148 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
 
         self._run(scenario())
 
+    def test_submit_confirms_publish_anyway_when_still_checking_modal_appears(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node is required to execute real bridge JS snippets")
+
+        class StillCheckingPage(NodeBackedPage):
+            def __init__(self, target_id: str, dom_state: dict[str, Any], modal_spec: dict[str, Any]) -> None:
+                super().__init__(target_id, dom_state)
+                self._modal_spec = modal_spec
+                self._injected = False
+
+            async def evaluate(self, js: str, *args: Any) -> str:
+                out = await super().evaluate(js, *args)
+                if not self._injected and "done.click()" in js:
+                    res = json.loads(out)
+                    if res.get("ok"):
+                        self._injected = True
+                        self.dom_state["nodes"].append(self._modal_spec)
+                return out
+
+        for label, modal_spec in [
+            (
+                "en",
+                {
+                    "tag": "TP-YT-PAPER-DIALOG",
+                    "attrs": {"aria-modal": "true"},
+                    "innerText": "We're still checking your content\nWe recommend keeping your content private until checks have been completed.\nPublish anyway\nGo back",
+                    "children": [
+                        {
+                            "tag": "YTCP-BUTTON",
+                            "text": "Publish anyway",
+                            "attrs": {"data-on-click": "confirm_receipt"},
+                        },
+                        {
+                            "tag": "YTCP-BUTTON",
+                            "text": "Go back",
+                        },
+                    ],
+                },
+            ),
+            (
+                "zh",
+                {
+                    "tag": "TP-YT-PAPER-DIALOG",
+                    "attrs": {"opened": ""},
+                    "innerText": "我们仍在检查你的内容\n建议你先将视频设为私享，直到检查完成。\n仍然发布\n返回",
+                    "children": [
+                        {
+                            "tag": "YTCP-BUTTON",
+                            "text": "仍然发布",
+                            "attrs": {"data-on-click": "confirm_receipt"},
+                        },
+                        {
+                            "tag": "YTCP-BUTTON",
+                            "text": "返回",
+                        },
+                    ],
+                },
+            ),
+        ]:
+            with self.subTest(locale=label):
+                dom = {
+                    "url": "https://studio.youtube.com/channel/UC_CHK_1/videos/upload",
+                    "ytcfgChannelId": "UC_CHK_1",
+                    "confirmVideoId": f"vid_pub_any_{label}",
+                    "nodes": [
+                        {
+                            "tag": "YTCP-UPLOADS-DIALOG",
+                            "videoId": f"vid_pub_any_{label}",
+                            "children": [
+                                {
+                                    "tag": "TP-YT-PAPER-RADIO-BUTTON",
+                                    "attrs": {"name": "UNLISTED", "role": "radio", "aria-checked": "true"},
+                                    "checked": True,
+                                },
+                                {
+                                    "tag": "YTCP-BUTTON",
+                                    "id": "done-button",
+                                    "text": "Save",
+                                },
+                            ],
+                        }
+                    ],
+                }
+                factory = FakeBrowserSessionFactory(
+                    lambda url, idx, d=dom, m=modal_spec: StillCheckingPage(f"target_{idx}", d, m)
+                )
+                rt = studio_runtime.StudioBridgeRuntime(
+                    browser_session_cls=factory,
+                    wizard_poll_interval=0.0,
+                    wizard_max_polls=3,
+                    details_poll_interval=0.0,
+                    details_max_polls=5,
+                )
+
+                async def scenario():
+                    attached = await rt.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_CHK_1"})
+                    tab_id = attached["tab_id"]
+                    obs = await rt.execute_action(
+                        tab_id,
+                        "UC_CHK_1",
+                        {"kind": "submit_save_or_schedule", "visibility": "unlisted", "schedule_utc": None},
+                        expected_video_id=f"vid_pub_any_{label}",
+                    )
+                    self.assertTrue(obs["receipt_confirmed"])
+                    self.assertEqual(obs["confirmed_video_id"], f"vid_pub_any_{label}")
+                    page = factory.created_sessions[0].pages[0]
+                    modal_btns = page.dom_state["nodes"][1]["children"]
+                    self.assertEqual(modal_btns[0]["clicks"], 1)
+                    self.assertEqual(modal_btns[1]["clicks"], 0)
+                    await rt.detach()
+
+                self._run(scenario())
+
+        # Unrelated modal MUST NOT be clicked by confirm_publish_anyway.js.
+        unrelated_dom = {
+            "url": "https://studio.youtube.com/channel/UC_CHK_1/videos/upload",
+            "ytcfgChannelId": "UC_CHK_1",
+            "nodes": [
+                {
+                    "tag": "TP-YT-PAPER-DIALOG",
+                    "attrs": {"aria-modal": "true"},
+                    "innerText": "Delete this video permanently?\nPublish anyway",
+                    "children": [{"tag": "BUTTON", "text": "Delete"}],
+                }
+            ],
+        }
+        # Only dialogs matching the still-checking text AND having Publish/Save anyway button are clicked.
+        unrelated_dom["nodes"][0]["innerText"] = "Delete this video permanently?"
+        factory_unrel = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", unrelated_dom))
+        rt_unrel = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory_unrel, details_poll_interval=0.0)
+
+        async def scenario_unrelated():
+            attached = await rt_unrel.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_CHK_1"})
+            page = factory_unrel.created_sessions[0].pages[0]
+            res = await rt_unrel._eval_json(page, studio_runtime.PUBLICATION_CONFIRM_PUBLISH_ANYWAY_JS)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["clicked"])
+            self.assertEqual(page.dom_state["nodes"][0]["children"][0]["clicks"], 0)
+            await rt_unrel.detach()
+
+        self._run(scenario_unrelated())
+
 
 if __name__ == "__main__":
     unittest.main()
