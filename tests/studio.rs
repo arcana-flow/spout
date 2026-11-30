@@ -925,7 +925,11 @@ fn studio_blocking_modal_at_open_wizard_recovers_with_model_or_pauses_without_mo
         ],
         &[("SPOUT_GENERAL_MODEL_URL", &refresh_general_url)],
     );
-    assert!(ok_out.status.success(), "{:?}", String::from_utf8_lossy(&ok_out.stderr));
+    assert!(
+        ok_out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
     let ok_view = parse_single_json(&ok_out.stdout);
     assert_eq!(ok_view["job"]["status"], "succeeded");
     assert_eq!(ok_view["video_id"], "vid_modal_rec_1");
