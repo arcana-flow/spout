@@ -972,7 +972,11 @@ class StudioBridgeRuntime:
                 schedule = {key: before_action.get(key) for key in ("schedule_date", "schedule_time", "schedule_tz")}
                 submit_js = submit_js.replace("/* studio-schedule-observation */ null", INSPECT_STATE_JS)
             last_error = "Studio submit button did not become ready"
-            async for attempt in self._poll(self._details_max_polls, self._details_poll_interval):
+            async for attempt in self._poll(
+                self._details_max_polls,
+                self._details_poll_interval,
+                timeout=STUDIO_UI_WAIT_TIMEOUT,
+            ):
                 if attempt:
                     await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
                 submit = await self._eval_json(page, submit_js, visibility, schedule, expected_video_id=expected_video_id)
@@ -992,8 +996,13 @@ class StudioBridgeRuntime:
             #    boundedly for the matching channel video row to transition from draft -> saved
             #    so orchestrator reconciliation sees the settled row without false pending_confirmation.
             max_receipt_polls = min(30, self._details_max_polls)
+            receipt_timeout = max(STUDIO_UI_WAIT_TIMEOUT, STUDIO_OPERATION_TIMEOUT - STUDIO_UI_WAIT_TIMEOUT)
             confirmed_publish_anyway = False
-            async for _ in self._poll(max_receipt_polls, self._details_poll_interval):
+            async for _ in self._poll(
+                max_receipt_polls,
+                self._details_poll_interval,
+                timeout=receipt_timeout,
+            ):
                 obs_after = await self.inspect_state(tab_id)
                 if obs_after.get("receipt_confirmed"):
                     return obs_after
@@ -1089,6 +1098,19 @@ class StudioBridgeRuntime:
             self._check_cancelled()
             current_url = (await page.get_url()) or ""
             if current_url.rstrip("/") == target_url.rstrip("/"):
+                reload_marker = f"spout_reload_{id(page)}_{asyncio.get_running_loop().time()}"
+                marker_set = False
+                try:
+                    stamped = await self._eval_json(
+                        page,
+                        "(tok) => { window.__spoutReloadMarker = tok; return JSON.stringify({marked: window.__spoutReloadMarker === tok}); }",
+                        reload_marker,
+                    )
+                    marker_set = bool(stamped.get("marked"))
+                except (ConnectionError, StudioActionCancelled):
+                    raise
+                except Exception:
+                    marker_set = False
                 if hasattr(page, "reload"):
                     await page.reload()
                 else:
@@ -1106,6 +1128,21 @@ class StudioBridgeRuntime:
                             reloaded_via_cdp = True
                     if not reloaded_via_cdp:
                         await page.goto(target_url)
+                if marker_set:
+                    async for _ in self._poll(20, self._details_poll_interval, bounded=True):
+                        try:
+                            probe = await self._eval_json(
+                                page,
+                                "(tok) => JSON.stringify({still_old: window.__spoutReloadMarker === tok})",
+                                reload_marker,
+                            )
+                            if not probe.get("still_old"):
+                                break
+                        except (ConnectionError, StudioActionCancelled):
+                            raise
+                        except Exception:
+                            # Old execution context torn down during navigation/reload.
+                            break
             else:
                 await page.goto(target_url)
             await self._wait_for_new_tab_channel_or_gate(page, tab_id, target_url)
