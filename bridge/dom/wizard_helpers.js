@@ -63,6 +63,31 @@
                 && isVisible(el);
         });
     };
+    const findBlockingModal = () => {
+        const wizardRoot = document.querySelector("ytcp-uploads-dialog");
+        const receipts = Array.from(document.querySelectorAll(
+            'ytcp-video-share-dialog, ytcp-uploads-still-processing-dialog, [test-id="video-published-dialog"], [test-id="upload-confirmation-dialog"]'
+        )).filter(isWizardDialogVisible);
+        const midrollDlg = midrollDialog();
+        const candidates = document.querySelectorAll(
+            'ytcp-dialog[open], tp-yt-paper-dialog[aria-modal="true"], tp-yt-paper-dialog[opened], [role="dialog"], dialog[open]'
+        );
+        for (const cand of candidates) {
+            if (cand === wizardRoot || cand === midrollDlg) continue;
+            if (wizardRoot && wizardRoot.contains && wizardRoot.contains(cand) && cand.id === "dialog") continue;
+            if (receipts.some(r => r === cand || (r.contains && r.contains(cand)))) continue;
+            if (midrollDlg && midrollDlg.contains && midrollDlg.contains(cand)) continue;
+            if (cand.matches && cand.matches('ytcp-text-menu, tp-yt-iron-dropdown, [role="menu"], .ytcp-text-menu')) continue;
+            if (cand.closest && cand.closest('ytcp-text-menu, tp-yt-iron-dropdown, [role="menu"]')) continue;
+            if (isVisible(cand)) {
+                const text = (cand.innerText || cand.textContent || "").trim().slice(0, 300);
+                if (text) {
+                    return { element: cand, text };
+                }
+            }
+        }
+        return null;
+    };
     const isFilePickerReady = () => {
         const inputs = document.querySelectorAll(
             'ytcp-uploads-dialog input[type="file"][name="Filedata"], ytcp-uploads-file-picker input[type="file"], input[type="file"][name="Filedata"]'

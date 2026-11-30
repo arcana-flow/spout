@@ -29,6 +29,7 @@
             activeStepId = (activeBadge.getAttribute("test-id") || activeBadge.getAttribute("step-id") || activeBadge.textContent || "").trim();
         }
     }
+    const modal = findBlockingModal();
     return JSON.stringify({
         ok: postFileTransitionReady,
         dialog_open: dlgOpen,
@@ -36,6 +37,7 @@
         has_title: Boolean(titleBox),
         has_desc: Boolean(descBox),
         has_draft_id: hasDraftId,
-        has_file_picker: hasFilePicker
+        has_file_picker: hasFilePicker,
+        blocking_dialog: modal ? modal.text : null
     });
 }

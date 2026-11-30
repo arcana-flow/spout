@@ -40,7 +40,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 
-STUDIO_OPERATION_TIMEOUT = 600
+STUDIO_OPERATION_TIMEOUT = 180
+STUDIO_UI_WAIT_TIMEOUT = 30
 STUDIO_BRIDGE_TIMEOUT = STUDIO_OPERATION_TIMEOUT + 30
 CDP_CONNECT_TIMEOUT = 15
 STUDIO_ORIGIN = "https://studio.youtube.com"
@@ -222,6 +223,7 @@ PUBLICATION_FILL_SCHEDULE_JS = _load_wizard_script("publication/fill_schedule.js
 PUBLICATION_OPEN_SCHEDULE_JS = _load_wizard_script("publication/open_schedule.js")
 PUBLICATION_SELECT_VISIBILITY_JS = _load_wizard_script("publication/select_visibility.js")
 PUBLICATION_SUBMIT_JS = _load_wizard_script("publication/submit.js")
+PUBLICATION_CONFIRM_PUBLISH_ANYWAY_JS = _load_wizard_script("publication/confirm_publish_anyway.js")
 WIZARD_ADVANCE_JS = _load_wizard_script("wizard/advance.js")
 WIZARD_DISMISS_DIALOG_JS = _load_wizard_script("wizard/dismiss_dialog.js")
 
@@ -410,9 +412,21 @@ class StudioBridgeRuntime:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise StudioActionCancelled("Studio action cancelled")
 
-    async def _poll(self, max_polls: int, interval: float, *, bounded: bool = False):
+    async def _poll(
+        self,
+        max_polls: int,
+        interval: float,
+        *,
+        bounded: bool = False,
+        timeout: float | None = None,
+    ):
         """Yield immediately, then back off to at most five seconds between probes."""
-        deadline = asyncio.get_running_loop().time() + (10 if bounded else STUDIO_OPERATION_TIMEOUT)
+        effective_timeout = (
+            timeout
+            if timeout is not None
+            else (10 if bounded else STUDIO_OPERATION_TIMEOUT)
+        )
+        deadline = asyncio.get_running_loop().time() + effective_timeout
         delay = max(interval, 0.001)
         attempt = 0
         while True:
@@ -574,7 +588,11 @@ class StudioBridgeRuntime:
     async def _open_upload_wizard(
         self, page: Any, tab_id: str, expected_channel_id: str, expected_video_id: str | None
     ) -> None:
-        async for attempt in self._poll(self._wizard_max_polls, self._wizard_poll_interval):
+        async for attempt in self._poll(
+            self._wizard_max_polls,
+            self._wizard_poll_interval,
+            timeout=STUDIO_UI_WAIT_TIMEOUT,
+        ):
             if attempt > 0:
                 await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
             trigger_res = await self._eval_json(page, OPEN_UPLOAD_WIZARD_TRIGGER_JS)
@@ -589,7 +607,11 @@ class StudioBridgeRuntime:
             return
         clicked_menu = status == "clicked_menu"
 
-        async for _ in self._poll(self._wizard_max_polls, self._wizard_poll_interval):
+        async for _ in self._poll(
+            self._wizard_max_polls,
+            self._wizard_poll_interval,
+            timeout=STUDIO_UI_WAIT_TIMEOUT,
+        ):
             poll = await self._eval_json(page, POLL_UPLOAD_WIZARD_JS, clicked_menu)
             if not poll.get("ok"):
                 raise RuntimeError(
@@ -612,8 +634,14 @@ class StudioBridgeRuntime:
     async def _wait_for_post_file_transition(self, page: Any) -> None:
         """Bounded wait after DOM.setFileInputFiles so Studio mounts Details + draft link."""
         seen_title_polls = 0
-        async for _ in self._poll(self._details_max_polls, self._details_poll_interval):
+        async for _ in self._poll(
+            self._details_max_polls,
+            self._details_poll_interval,
+            timeout=STUDIO_UI_WAIT_TIMEOUT,
+        ):
             ready = await self._eval_json(page, POLL_POST_FILE_READY_JS)
+            if ready.get("blocking_dialog"):
+                raise RuntimeError(f"blocking modal dialog: {ready['blocking_dialog']}")
             has_title = bool(ready.get("has_title"))
             has_draft = bool(ready.get("has_draft_id"))
             has_picker = bool(ready.get("has_file_picker"))
@@ -626,6 +654,9 @@ class StudioBridgeRuntime:
                 seen_title_polls += 1
                 if seen_title_polls >= 6:
                     return
+        raise RuntimeError(
+            "Studio upload dialog did not transition to Details after selecting video file"
+        )
 
     async def _wait_for_details_inputs(
         self, page: Any, *, need_desc: bool, expected_video_id: str | None
@@ -636,8 +667,14 @@ class StudioBridgeRuntime:
         switch back to the DETAILS stepper tab inside the same open draft dialog first.
         """
         switched_to_details = False
-        async for _ in self._poll(self._details_max_polls, self._details_poll_interval):
+        async for _ in self._poll(
+            self._details_max_polls,
+            self._details_poll_interval,
+            timeout=STUDIO_UI_WAIT_TIMEOUT,
+        ):
             ready = await self._eval_json(page, POLL_POST_FILE_READY_JS)
+            if ready.get("blocking_dialog"):
+                raise RuntimeError(f"blocking modal dialog: {ready['blocking_dialog']}")
             if ready.get("has_title") and (not need_desc or ready.get("has_desc")):
                 return
             if not switched_to_details and ready.get("dialog_open") and not ready.get("has_title"):
@@ -646,6 +683,7 @@ class StudioBridgeRuntime:
                     click_res = await self._eval_json(page, CLICK_DETAILS_STEP_JS, expected_video_id=expected_video_id)
                     if click_res.get("clicked"):
                         switched_to_details = True
+        raise RuntimeError("Studio Details inputs did not become ready")
 
     async def _reopen_draft(self, page: Any, tab_id: str, video_id: str) -> None:
         res = await self._eval_json(page, REOPEN_DRAFT_JS, video_id)
@@ -934,7 +972,11 @@ class StudioBridgeRuntime:
                 schedule = {key: before_action.get(key) for key in ("schedule_date", "schedule_time", "schedule_tz")}
                 submit_js = submit_js.replace("/* studio-schedule-observation */ null", INSPECT_STATE_JS)
             last_error = "Studio submit button did not become ready"
-            async for attempt in self._poll(self._details_max_polls, self._details_poll_interval):
+            async for attempt in self._poll(
+                self._details_max_polls,
+                self._details_poll_interval,
+                timeout=STUDIO_UI_WAIT_TIMEOUT,
+            ):
                 if attempt:
                     await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
                 submit = await self._eval_json(page, submit_js, visibility, schedule, expected_video_id=expected_video_id)
@@ -954,10 +996,26 @@ class StudioBridgeRuntime:
             #    boundedly for the matching channel video row to transition from draft -> saved
             #    so orchestrator reconciliation sees the settled row without false pending_confirmation.
             max_receipt_polls = min(30, self._details_max_polls)
-            async for _ in self._poll(max_receipt_polls, self._details_poll_interval):
+            receipt_timeout = max(STUDIO_UI_WAIT_TIMEOUT, STUDIO_OPERATION_TIMEOUT - STUDIO_UI_WAIT_TIMEOUT)
+            confirmed_publish_anyway = False
+            async for _ in self._poll(
+                max_receipt_polls,
+                self._details_poll_interval,
+                timeout=receipt_timeout,
+            ):
                 obs_after = await self.inspect_state(tab_id)
                 if obs_after.get("receipt_confirmed"):
                     return obs_after
+                if not confirmed_publish_anyway and obs_after.get("dialog_message"):
+                    await self._verify_channel_before_mutation(tab_id, expected_channel_id, expected_video_id)
+                    confirm = await self._eval_json(
+                        page,
+                        PUBLICATION_CONFIRM_PUBLISH_ANYWAY_JS,
+                        expected_video_id=expected_video_id,
+                    )
+                    if confirm.get("clicked"):
+                        confirmed_publish_anyway = True
+                        continue
                 if prev_draft_id and not obs_after.get("draft_video_id") and obs_after.get("wizard_step") is None:
                     row_polls = max(1, min(12, self._details_max_polls))
                     async for _ in self._poll(row_polls, self._details_poll_interval, bounded=True):
@@ -1038,7 +1096,61 @@ class StudioBridgeRuntime:
             if not validate_studio_url(target_url, expected_channel_id):
                 raise ValueError(f"refused non-Studio or cross-channel URL: {target_url}")
             self._check_cancelled()
-            await page.goto(target_url)
+            current_url = (await page.get_url()) or ""
+            if current_url.rstrip("/") == target_url.rstrip("/"):
+                reload_marker = f"spout_reload_{id(page)}_{asyncio.get_running_loop().time()}"
+                marker_set = False
+                try:
+                    stamped = await self._eval_json(
+                        page,
+                        "(tok) => { window.__spoutReloadMarker = tok; return JSON.stringify({marked: window.__spoutReloadMarker === tok}); }",
+                        reload_marker,
+                    )
+                    marker_set = bool(stamped.get("marked"))
+                except (ConnectionError, StudioActionCancelled):
+                    raise
+                except Exception:
+                    marker_set = False
+                if hasattr(page, "reload"):
+                    await page.reload()
+                else:
+                    reloaded_via_cdp = False
+                    if self.session is not None and hasattr(self.session, "get_or_create_cdp_session"):
+                        target_id = self._page_target_id(page)
+                        cdp_session = await self.session.get_or_create_cdp_session(
+                            target_id=target_id, focus=False
+                        )
+                        cdp_client = getattr(cdp_session, "cdp_client", None)
+                        session_id = getattr(cdp_session, "session_id", None)
+                        page_domain = getattr(getattr(cdp_client, "send", None), "Page", None)
+                        if cdp_client is not None and session_id and hasattr(page_domain, "reload"):
+                            await page_domain.reload(session_id=session_id)
+                            reloaded_via_cdp = True
+                    if not reloaded_via_cdp:
+                        await page.goto(target_url)
+                if marker_set:
+                    reloaded = False
+                    async for _ in self._poll(20, self._details_poll_interval, bounded=True):
+                        try:
+                            probe = await self._eval_json(
+                                page,
+                                "(tok) => JSON.stringify({still_old: window.__spoutReloadMarker === tok})",
+                                reload_marker,
+                            )
+                            if not probe.get("still_old"):
+                                reloaded = True
+                                break
+                        except (ConnectionError, StudioActionCancelled):
+                            raise
+                        except Exception:
+                            # Old execution context torn down during navigation/reload.
+                            reloaded = True
+                            break
+                    if not reloaded:
+                        raise RuntimeError("Studio page did not reload after navigate_studio")
+            else:
+                await page.goto(target_url)
+            await self._wait_for_new_tab_channel_or_gate(page, tab_id, target_url)
         elif kind == "retry_current_step":
             pass
         else:
