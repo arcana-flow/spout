@@ -1129,6 +1129,7 @@ class StudioBridgeRuntime:
                     if not reloaded_via_cdp:
                         await page.goto(target_url)
                 if marker_set:
+                    reloaded = False
                     async for _ in self._poll(20, self._details_poll_interval, bounded=True):
                         try:
                             probe = await self._eval_json(
@@ -1137,12 +1138,16 @@ class StudioBridgeRuntime:
                                 reload_marker,
                             )
                             if not probe.get("still_old"):
+                                reloaded = True
                                 break
                         except (ConnectionError, StudioActionCancelled):
                             raise
                         except Exception:
                             # Old execution context torn down during navigation/reload.
+                            reloaded = True
                             break
+                    if not reloaded:
+                        raise RuntimeError("Studio page did not reload after navigate_studio")
             else:
                 await page.goto(target_url)
             await self._wait_for_new_tab_channel_or_gate(page, tab_id, target_url)

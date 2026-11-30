@@ -1969,14 +1969,14 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
         # 2) navigate_studio on same URL waits for the old document's reload marker to clear
         #    before inspecting the new document.
         class StatefulReloadPage(NodeBackedPage):
-            def __init__(self, target_id: str, dom_state: dict[str, Any]) -> None:
+            def __init__(self, target_id: str, dom_state: dict[str, Any], stale_probes: int = 2) -> None:
                 super().__init__(target_id, dom_state)
                 self._marker: str | None = None
+                self._stale_probes_init = stale_probes
                 self._stale_probes_left = 0
 
             async def reload(self) -> None:
-                # Simulate browser reload that keeps old document alive for 2 probes before swapping.
-                self._stale_probes_left = 2
+                self._stale_probes_left = self._stale_probes_init
 
             async def evaluate(self, js: str, *args: Any) -> str:
                 if "__spoutReloadMarker = tok" in js:
@@ -2026,6 +2026,34 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             await rt_rel.detach()
 
         self._run(scenario_reload())
+
+        # 2b) Persistent reload marker -> MUST fail closed instead of inspecting stale old page.
+        stale_dom = {
+            "url": "https://studio.youtube.com/channel/UC_REL_1/videos/upload",
+            "ytcfgChannelId": "UC_REL_1",
+            "nodes": [],
+        }
+        factory_stale = FakeBrowserSessionFactory(
+            lambda url, idx: StatefulReloadPage(f"target_{idx}", stale_dom, stale_probes=999)
+        )
+        rt_stale = studio_runtime.StudioBridgeRuntime(
+            browser_session_cls=factory_stale,
+            wizard_poll_interval=0.0,
+            details_poll_interval=0.0,
+            details_max_polls=3,
+        )
+
+        async def scenario_reload_stuck():
+            attached = await rt_stale.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_REL_1"})
+            with self.assertRaisesRegex(RuntimeError, "did not reload"):
+                await rt_stale.execute_action(
+                    attached["tab_id"],
+                    "UC_REL_1",
+                    {"kind": "navigate_studio", "url": "https://studio.youtube.com/channel/UC_REL_1/videos/upload"},
+                )
+            await rt_stale.detach()
+
+        self._run(scenario_reload_stuck())
 
         # 3) dismiss_dialog MUST NOT click OK/确定/確定 on non-feature-notice or destructive dialogs.
         for non_notice in [
