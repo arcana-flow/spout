@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -101,12 +102,20 @@ pub trait StudioBridge {
 #[derive(Debug, Clone)]
 pub struct StudioBridgeConfig {
     pub program: PathBuf,
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
 }
 
 impl StudioBridgeConfig {
+    pub(crate) fn python(program: PathBuf, script: PathBuf) -> Self {
+        Self {
+            program,
+            args: vec![script.into_os_string()],
+        }
+    }
+
     /// Resolves the bridge command from environment overrides or the bundled `bridge/studio_bridge.py`.
     /// Never called on the `--api` route.
+    #[cfg(feature = "cli")]
     pub fn from_env() -> Result<Self, BridgeError> {
         if let Ok(explicit_bin) = env::var("SPOUT_STUDIO_BRIDGE_BIN") {
             let trimmed = explicit_bin.trim();
@@ -115,7 +124,7 @@ impl StudioBridgeConfig {
                 if let Ok(script) = env::var("SPOUT_STUDIO_BRIDGE_SCRIPT")
                     && !script.trim().is_empty()
                 {
-                    args.push(script.trim().to_string());
+                    args.push(script.trim().into());
                 }
                 return Ok(Self {
                     program: PathBuf::from(trimmed),
@@ -143,34 +152,13 @@ impl StudioBridgeConfig {
         }
 
         let explicit = env::var("SPOUT_STUDIO_PYTHON").ok();
-        let full = bridge_dir.join("full-runtime").exists();
-        let (program, mut args) = if let Some(path) = explicit
+        let program = explicit
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty())
-        {
-            (PathBuf::from(path), Vec::new())
-        } else if full {
-            let python = root.join(if cfg!(windows) {
-                "python/python.exe"
-            } else {
-                "python/bin/python3"
-            });
-            if !python.is_file() {
-                return Err(BridgeError::LaunchFailed(format!(
-                    "missing bundled Python at {}; extract the complete full archive",
-                    python.display()
-                )));
-            }
-            (python, vec!["-E".to_string(), "-s".to_string()])
-        } else {
-            (
-                PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
-                Vec::new(),
-            )
-        };
-        args.push(script.to_string_lossy().into_owned());
-        Ok(Self { program, args })
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+        Ok(Self::python(program, script))
     }
 
     pub fn spawn(&self) -> Result<ProcessStudioBridge, BridgeError> {
@@ -340,6 +328,7 @@ impl ProcessStudioBridge {
         self.call_with_timeout(request, timeout, &mut || false)
     }
 
+    #[cfg(feature = "cli")]
     pub(crate) fn check_runtime(&mut self) -> Result<Value, BridgeError> {
         self.call_readonly(&json!({"op": "check_runtime"}))
     }
@@ -615,9 +604,9 @@ mod tests {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" })),
             args: vec![
-                "-u".to_string(),
-                "-c".to_string(),
-                "import json, sys; assert json.loads(sys.stdin.readline())['op'] == 'execute_action'; assert json.loads(sys.stdin.readline())['op'] == 'cancel_action'; print(json.dumps({'ok': False, 'code': 'cancelled'}))".to_string(),
+                "-u".into(),
+                "-c".into(),
+                "import json, sys; assert json.loads(sys.stdin.readline())['op'] == 'execute_action'; assert json.loads(sys.stdin.readline())['op'] == 'cancel_action'; print(json.dumps({'ok': False, 'code': 'cancelled'}))".into(),
             ],
         };
         let mut bridge = cfg.spawn().expect("spawn cancellable bridge stub");
@@ -638,9 +627,9 @@ mod tests {
         let cfg = StudioBridgeConfig {
             program: PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
             args: vec![
-                "-u".to_string(),
-                "-c".to_string(),
-                "import sys, time; sys.stdin.readline(); sys.stderr.write('waiting for Chrome approval\\n'); sys.stderr.flush(); time.sleep(30)".to_string(),
+                "-u".into(),
+                "-c".into(),
+                "import sys, time; sys.stdin.readline(); sys.stderr.write('waiting for Chrome approval\\n'); sys.stderr.flush(); time.sleep(30)".into(),
             ],
         };
         let mut bridge = cfg.spawn().expect("spawn hung python stub");

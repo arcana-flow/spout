@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::cli::{Audience, Visibility};
-use crate::queue::CreationState;
+use crate::studio::CreationState;
+use crate::studio::{Audience, Visibility};
 
 use super::schedule::verify_displayed_schedule;
 use super::{PageObservation, StudioIntent};

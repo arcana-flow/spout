@@ -410,8 +410,11 @@ fn map_studio_outcome<S: JobStore>(
         StudioOutcome::Complete {
             receipt,
             checkpoint,
+            checkpoint_error,
         } => {
-            let _ = hooks.mark_known(&receipt.video_id, &checkpoint);
+            if checkpoint_error.is_some() {
+                let _ = hooks.mark_known(&receipt.video_id, &checkpoint);
+            }
             JobOutcome::succeeded(Some(json!({
                 "outcome": "complete",
                 "route": "studio",
@@ -461,8 +464,14 @@ fn map_studio_outcome<S: JobStore>(
             )
             .with_creation(CreationState::Unconfirmed)
         }
-        StudioOutcome::Blocked { info, checkpoint } => {
-            let _ = hooks.mark_known(&info.video_id, &checkpoint);
+        StudioOutcome::Blocked {
+            info,
+            checkpoint,
+            checkpoint_error,
+        } => {
+            if checkpoint_error.is_some() {
+                let _ = hooks.mark_known(&info.video_id, &checkpoint);
+            }
             JobOutcome::failed(info.reason.clone())
                 .with_result(json!({
                     "outcome": "blocked",

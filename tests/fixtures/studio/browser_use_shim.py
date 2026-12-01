@@ -178,6 +178,10 @@ class BrowserSession:
         _log({"call": "BrowserSession.kill"})
         raise AssertionError("Bridge MUST NEVER call session.kill()")
 
-    async def close_page(self, *args, **kwargs):
-        _log({"call": "BrowserSession.close_page"})
-        raise AssertionError("Bridge MUST NEVER call session.close_page()")
+    async def close_page(self, page):
+        tid = page._target_id
+        st = _load_state()
+        del st["tabs"][tid]
+        _save_state(st)
+        self._pages.remove(page)
+        _log({"call": "BrowserSession.close_page", "target_id": tid})

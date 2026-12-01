@@ -2,14 +2,14 @@ use std::env;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::queue::CreationState;
+use crate::studio::CreationState;
 use crate::studio::bridge::{BridgeError, StudioBridge};
 use crate::studio::validator::{StudioAction, is_valid_video_id, validate_action};
 use crate::studio::{
     StudioBlockedInfo, StudioCheckpoint, StudioHooks, StudioIntent, StudioOutcome, StudioPhase,
 };
 
-use super::build_receipt;
+use super::complete_upload;
 use super::recovery::{ReconcileDecision, reconcile_known_video, reconcile_unconfirmed};
 use super::steps::{inspect_and_check_gate, observe_progress_and_draft};
 
@@ -194,9 +194,13 @@ pub(super) fn finish_upload(
                             ),
                         };
                         checkpoint.blocked = Some(info.clone());
-                        let _ = hooks.mark_known(raw_vid, &checkpoint);
+                        let checkpoint_error = hooks.mark_known(raw_vid, &checkpoint).err();
                         let _ = bridge.detach_keep_alive();
-                        return StudioOutcome::Blocked { info, checkpoint };
+                        return StudioOutcome::Blocked {
+                            info,
+                            checkpoint,
+                            checkpoint_error,
+                        };
                     }
                     None => {
                         let _ = bridge.detach_keep_alive();
@@ -224,17 +228,9 @@ pub(super) fn finish_upload(
                     return outcome;
                 }
 
-                let vid = raw_vid.to_string();
-                checkpoint.draft_video_id = Some(vid.clone());
-                checkpoint.phase = StudioPhase::Submitted;
-                checkpoint.pause_reason = None;
-                let _ = hooks.mark_known(&vid, &checkpoint);
-                let receipt = build_receipt(&vid, intent, &checkpoint);
+                let outcome = complete_upload(raw_vid, intent, checkpoint, hooks);
                 let _ = bridge.detach_keep_alive();
-                return StudioOutcome::Complete {
-                    receipt,
-                    checkpoint,
-                };
+                return outcome;
             }
 
             // Submit returned without a confirmed receipt -> check task-linked evidence.

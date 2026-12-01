@@ -246,31 +246,9 @@ impl JobStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "state", content = "id", rename_all = "snake_case")]
-pub enum CreationState {
-    #[default]
-    None,
-    Unconfirmed,
-    Known(String),
-}
+pub use crate::studio::CreationState;
 
 impl CreationState {
-    pub fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    pub fn is_unconfirmed(&self) -> bool {
-        matches!(self, Self::Unconfirmed)
-    }
-
-    pub fn known_id(&self) -> Option<&str> {
-        match self {
-            Self::Known(id) => Some(id.as_str()),
-            _ => None,
-        }
-    }
-
     fn as_db_parts(&self) -> Result<(&'static str, Option<&str>)> {
         match self {
             Self::None => Ok(("none", None)),

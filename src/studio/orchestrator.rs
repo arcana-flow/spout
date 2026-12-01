@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cli::Visibility;
-use crate::queue::CreationState;
+use crate::studio::CreationState;
+use crate::studio::Visibility;
 use crate::upload;
 
 use super::bridge::{BridgeError, StudioBridge};
@@ -37,6 +37,7 @@ pub fn run_studio_upload(
         return StudioOutcome::Blocked {
             info: blocked,
             checkpoint,
+            checkpoint_error: None,
         };
     }
 
@@ -1033,6 +1034,23 @@ pub fn run_studio_upload(
     submit::finish_upload(intent, checkpoint, creation, &tab_id, bridge, hooks)
 }
 
+fn complete_upload(
+    video_id: &str,
+    intent: &StudioIntent,
+    mut checkpoint: StudioCheckpoint,
+    hooks: &mut dyn StudioHooks,
+) -> StudioOutcome {
+    checkpoint.draft_video_id = Some(video_id.to_string());
+    checkpoint.phase = StudioPhase::Submitted;
+    checkpoint.pause_reason = None;
+    let checkpoint_error = hooks.mark_known(video_id, &checkpoint).err();
+    StudioOutcome::Complete {
+        receipt: build_receipt(video_id, intent, &checkpoint),
+        checkpoint,
+        checkpoint_error,
+    }
+}
+
 fn build_receipt(
     video_id: &str,
     intent: &StudioIntent,
@@ -1062,5 +1080,67 @@ fn build_receipt(
         browser_kept_alive: true,
         tab_kept_alive: true,
         submitted_at: format_utc_rfc3339(now_secs),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::Audience;
+
+    struct FailingCheckpoint;
+
+    impl StudioHooks for FailingCheckpoint {
+        fn progress_percent(&mut self, _: u8, _: u64) {}
+        fn save_checkpoint(&mut self, _: &StudioCheckpoint) -> Result<(), String> {
+            Ok(())
+        }
+        fn mark_unconfirmed(&mut self, _: &StudioCheckpoint) -> Result<(), String> {
+            Ok(())
+        }
+        fn mark_known(
+            &mut self,
+            video_id: &str,
+            checkpoint: &StudioCheckpoint,
+        ) -> Result<(), String> {
+            assert_eq!(checkpoint.phase, StudioPhase::Submitted);
+            assert_eq!(checkpoint.draft_video_id.as_deref(), Some(video_id));
+            Err("storage unavailable".into())
+        }
+        fn is_cancelled(&mut self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn confirmed_video_survives_checkpoint_write_failure() {
+        let intent = StudioIntent {
+            channel_id: "UCtest".into(),
+            channel_name: "Test".into(),
+            video_path: "clip.mp4".into(),
+            video_size_bytes: 10,
+            thumbnail_path: None,
+            title: "Test".into(),
+            description: String::new(),
+            visibility: Visibility::Private,
+            audience: Audience::NotMadeForKids,
+            publish_at: None,
+            ad_slots: vec![],
+            cdp_url: "http://127.0.0.1:9222".into(),
+            task_token: "task".into(),
+        };
+        let checkpoint =
+            StudioCheckpoint::initial(intent.cdp_url.clone(), intent.task_token.clone());
+        let StudioOutcome::Complete {
+            receipt,
+            checkpoint,
+            checkpoint_error,
+        } = complete_upload("video123", &intent, checkpoint, &mut FailingCheckpoint)
+        else {
+            panic!("expected confirmed upload");
+        };
+        assert_eq!(receipt.video_id, "video123");
+        assert_eq!(checkpoint.phase, StudioPhase::Submitted);
+        assert_eq!(checkpoint_error.as_deref(), Some("storage unavailable"));
     }
 }

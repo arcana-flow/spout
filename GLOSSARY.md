@@ -26,6 +26,10 @@ The audience the user selects for an uploaded video. The options are private, un
 **Background Job**  
 An upload that can continue after the user leaves the terminal session and can be tracked by its job ID.
 
+**Upload Checkpoint**
+
+A record of one upload's progress that can be used to resume that upload or verify the outcome of an interrupted submission. When using Spout as a library, the caller saves checkpoints and decides when to resume.
+
 **Mid-roll Ad Slot**  
 A point during video playback where the platform may serve an ad. The platform decides whether to serve an ad there.
 

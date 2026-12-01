@@ -48,5 +48,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked --no-default-features
+      - if: runner.os == 'Linux'
+        run: python -X utf8 -B -m unittest discover -s tests -p test_studio_bridge.py

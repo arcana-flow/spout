@@ -3,23 +3,31 @@ name = "spout"
 version = "0.2.2"
 edition = "2024"
 
+[features]
+default = ["cli"]
+cli = ["dep:base64", "dep:clap", "dep:ring", "dep:rusqlite", "dep:zeroize", "dep:libc", "dep:windows-sys"]
+
+[[bin]]
+name = "spout"
+required-features = ["cli"]
+
 [dependencies]
-base64 = "0.23"
-clap = { version = "4", features = ["derive"] }
+base64 = { version = "0.23", optional = true }
+clap = { optional = true, version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-ring = "0.17"
-rusqlite = { version = "0.41", features = ["bundled"] }
+ring = { version = "0.17", optional = true }
+rusqlite = { optional = true, version = "0.41", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 url = "2.5"
-zeroize = { version = "1.9", features = ["derive"] }
+zeroize = { optional = true, version = "1.9", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { optional = true, version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

@@ -96,15 +96,15 @@ jobs:
           [[ "${version%$'\r'}" == "spout ${TAG#v}" ]]
           help=$("$bin" --help)
           grep -qF 'Usage: spout' <<< "$help"
-      - name: Package and verify portable archives
+      - name: Package and verify slim archive
         shell: bash
         run: |
-          python .github/scripts/package_release.py --target "$TARGET" \
+          python .github/scripts/package_release.py \
             --binary "target/$TARGET/release/$BINARY" --archive-prefix "dist/$ARCHIVE_PREFIX"
       - uses: actions/upload-artifact@v7
         with:
           name: spout-${{ matrix.platform }}
-          path: dist/${{ env.ARCHIVE_PREFIX }}-*.${{ matrix.extension }}
+          path: dist/${{ env.ARCHIVE_PREFIX }}-slim.${{ matrix.extension }}
           if-no-files-found: error
           overwrite: true
 
@@ -145,15 +145,12 @@ jobs:
           }
 
           verify_tag
-          assets=()
-          for variant in full slim; do
-            assets+=(
-              "spout-$TAG-linux-x86_64-$variant.tar.gz"
-              "spout-$TAG-macos-x86_64-$variant.tar.gz"
-              "spout-$TAG-macos-aarch64-$variant.tar.gz"
-              "spout-$TAG-windows-x86_64-$variant.zip"
-            )
-          done
+          assets=(
+            "spout-$TAG-linux-x86_64-slim.tar.gz"
+            "spout-$TAG-macos-x86_64-slim.tar.gz"
+            "spout-$TAG-macos-aarch64-slim.tar.gz"
+            "spout-$TAG-windows-x86_64-slim.zip"
+          )
           sha256sum "${assets[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
           assets+=(SHA256SUMS)

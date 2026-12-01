@@ -14,7 +14,7 @@ Contract & Verified browser-use==0.13.14 Lifecycle:
     stealing window focus.
   - `await session.stop()` dispatches `BrowserStopEvent(force=False)`, respecting
     `keep_alive=True` and closing our CDP client cleanly without closing the browser or tab.
-    NEVER calls `session.kill()` or `session.close_page(...)`.
+    Status queries close only the temporary tabs they create. The bridge never kills the session.
 - Fail-closed guarantees:
   - Verifies active Studio channel ID and auth gate BEFORE every DOM/CDP mutation.
   - Fails closed (`action_failed`) whenever a required selector or control is missing.
@@ -1396,12 +1396,18 @@ class StudioBridgeRuntime:
         resolved_tab_id = tab_id
         if isinstance(tab_id, str) and tab_id.strip():
             page = await self._find_page(tab_id.strip())
-        opened_page = page is None and video_id is not None
-        if opened_page:
+        if page is None and video_id is not None:
             page = await session.new_page(f"{STUDIO_ORIGIN}/video/{video_id}/edit")
-            resolved_tab_id = self._page_target_id(page, len(self.pages_by_id) + 1)
-            self.pages_by_id[resolved_tab_id] = page
-        if page is None:
+            resolved_tab_id = None
+            try:
+                st = await self._wait_for_observation(
+                    page, INSPECT_LIVE_STATUS_JS, channel_id,
+                    lambda obs: obs.get("video_id") == video_id and self._has_verifiable_status(obs),
+                    video_id,
+                )
+            finally:
+                await asyncio.wait_for(session.close_page(page), timeout=4.0)
+        elif page is None:
             return {
                 "live_verified": False,
                 "cdp_url": cdp_url,
@@ -1417,12 +1423,6 @@ class StudioBridgeRuntime:
                 "note": "no Studio tab or video ID available to query",
             }
 
-        if opened_page:
-            st = await self._wait_for_observation(
-                page, INSPECT_LIVE_STATUS_JS, channel_id,
-                lambda obs: obs.get("video_id") == video_id and self._has_verifiable_status(obs),
-                video_id,
-            )
         else:
             st = await self._eval_json(page, INSPECT_LIVE_STATUS_JS, video_id or "")
         active_ch = st.get("active_channel_id")

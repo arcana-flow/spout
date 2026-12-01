@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

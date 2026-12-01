@@ -117,25 +117,7 @@ impl UploadRoute {
     }
 }
 
-/// Target audience visibility for an uploaded video.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Visibility {
-    #[default]
-    Private,
-    Unlisted,
-    Public,
-}
-
-/// Explicit audience classification for YouTube Studio (COPPA / Made for Kids).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Audience {
-    #[value(name = "made-for-kids")]
-    MadeForKids,
-    #[value(name = "not-made-for-kids")]
-    NotMadeForKids,
-}
+pub use crate::studio::{Audience, Visibility};
 
 /// Arguments for `spout upload`.
 #[derive(Debug, Clone, PartialEq, Eq, Args, Serialize, Deserialize)]

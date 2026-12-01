@@ -4,8 +4,8 @@ Spout is a command-line tool for uploading videos to YouTube. The default workfl
 
 ## Quick start
 
-1. Download the `full` archive for your platform and extract it. [GitHub Releases](https://github.com/arcana-flow/spout/releases)
-2. Sign in to YouTube Studio in Chrome or Chromium and enable local remote debugging. [Browser setup](docs/youtube-studio.md#youtube-studio-route-setup-default)
+1. Download the `slim` archive for your platform and extract it. [GitHub Releases](https://github.com/arcana-flow/spout/releases)
+2. Set up Python 3.12 and the Studio bridge dependencies. Sign in to YouTube Studio in Chrome or Chromium and enable local remote debugging. [Studio setup](docs/youtube-studio.md#youtube-studio-route-setup-default)
 3. Run the following from the extracted directory, replacing `UC...` with your channel ID.
 
    ```sh
@@ -18,10 +18,7 @@ Spout is a command-line tool for uploading videos to YouTube. The default workfl
 
 Extract the archive and run `spout` (or `spout.exe`) directly. Keep the archive contents together. Spout can run from any working directory.
 
-- **`full`** includes the Studio bridge, Python, and its dependencies.
-- **`slim`** includes the executable and `bridge/`. To use Studio, install the locked dependencies into an external Python 3.12 environment and select its Python with `SPOUT_STUDIO_PYTHON` or put it on `PATH`.
-
-Windows x64, Linux x64, macOS Intel, and macOS Apple Silicon each have both variants.
+Windows x64, Linux x64, macOS Intel, and macOS Apple Silicon each have one `slim` archive containing the executable and `bridge/`. To use Studio, install the locked dependencies into a Python 3.12 environment and select its Python with `SPOUT_STUDIO_PYTHON` or put it on `PATH`.
 
 ## Documentation
 
@@ -30,4 +27,5 @@ Windows x64, Linux x64, macOS Intel, and macOS Apple Silicon each have both vari
 | [YouTube Studio uploads](docs/youtube-studio.md) | Browser setup, upload options, scheduling, and optional models |
 | [Jobs and recovery](docs/jobs.md) | Background uploads, job status, retries, and local state |
 | [YouTube Data API uploads](docs/youtube-api.md) | Explicit API route, OAuth, and Content ID configuration |
+| [Using Spout from Rust](docs/rust-library.md) | Cargo dependencies, blocking uploads, checkpoints, and Studio status |
 | [Building and developing Spout](docs/development.md) | Source builds, project layout, and architecture decisions |

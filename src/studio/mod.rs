@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod cdp;
+mod client;
 pub mod models;
 pub mod orchestrator;
 pub mod schedule;
@@ -9,8 +10,54 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{Audience, Visibility};
 use crate::studio::schedule::ScheduledInstant;
+pub use client::{StudioClient, StudioInputError, StudioRunError};
+
+/// Target audience visibility for an uploaded video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Private,
+    Unlisted,
+    Public,
+}
+
+/// Explicit audience classification for YouTube Studio (COPPA / Made for Kids).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    MadeForKids,
+    NotMadeForKids,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", content = "id", rename_all = "snake_case")]
+pub enum CreationState {
+    #[default]
+    None,
+    Unconfirmed,
+    Known(String),
+}
+
+impl CreationState {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn is_unconfirmed(&self) -> bool {
+        matches!(self, Self::Unconfirmed)
+    }
+
+    pub fn known_id(&self) -> Option<&str> {
+        match self {
+            Self::Known(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+}
 
 /// Workflow phase persisted in a Studio job checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -283,6 +330,8 @@ pub enum StudioOutcome {
     Complete {
         receipt: StudioReceipt,
         checkpoint: StudioCheckpoint,
+        /// The video was confirmed, but saving its checkpoint failed.
+        checkpoint_error: Option<String>,
     },
     Paused {
         reason: PauseReason,
@@ -296,6 +345,8 @@ pub enum StudioOutcome {
     Blocked {
         info: StudioBlockedInfo,
         checkpoint: StudioCheckpoint,
+        /// Saving the confirmed wrong-channel video checkpoint failed.
+        checkpoint_error: Option<String>,
     },
     Failed {
         checkpoint: StudioCheckpoint,
@@ -307,7 +358,11 @@ pub enum StudioOutcome {
     },
 }
 
-/// Progress & persistence hooks supplied by the runtime to the Studio orchestrator.
+/// Progress, checkpoint persistence, and cancellation for a blocking upload.
+///
+/// Persist the checkpoint and creation state together. `save_checkpoint`
+/// retains the last creation state, while `mark_unconfirmed` and `mark_known`
+/// change it. Pass both saved values back when resuming the same upload.
 pub trait StudioHooks {
     fn progress_percent(&mut self, percent: u8, total_bytes: u64);
     fn save_checkpoint(&mut self, checkpoint: &StudioCheckpoint) -> Result<(), String>;

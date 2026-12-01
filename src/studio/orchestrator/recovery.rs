@@ -1,16 +1,16 @@
 use crate::upload;
 
-use super::build_receipt;
+use super::complete_upload;
 use super::steps::{pause_job, update_percent};
 use crate::studio::bridge::{BridgeError, StudioBridge};
 use crate::studio::schedule::verify_displayed_schedule;
 use crate::studio::validator::is_valid_video_id;
 use crate::studio::{
     EvidenceReport, LiveStatusReport, PauseReason, StudioBlockedInfo, StudioCheckpoint,
-    StudioHooks, StudioIntent, StudioOutcome, StudioPhase,
+    StudioHooks, StudioIntent, StudioOutcome,
 };
 
-/// Queries live video state from YouTube Studio without closing the browser or tab.
+/// Queries live video state and preserves existing browser tabs.
 pub fn query_studio_live_status(
     cdp_url: &str,
     channel_id: &str,
@@ -170,10 +170,11 @@ pub(super) fn reconcile_unconfirmed(
                 ),
             };
             checkpoint.blocked = Some(info.clone());
-            let _ = hooks.mark_known(vid, checkpoint);
+            let checkpoint_error = hooks.mark_known(vid, checkpoint).err();
             return ReconcileDecision::Terminal(Box::new(StudioOutcome::Blocked {
                 info,
                 checkpoint: checkpoint.clone(),
+                checkpoint_error,
             }));
         }
         Some(_) => {}
@@ -257,10 +258,11 @@ pub(super) fn reconcile_known_video(
                 ),
             };
             checkpoint.blocked = Some(info.clone());
-            let _ = hooks.mark_known(known_id, checkpoint);
+            let checkpoint_error = hooks.mark_known(known_id, checkpoint).err();
             return StudioOutcome::Blocked {
                 info,
                 checkpoint: checkpoint.clone(),
+                checkpoint_error,
             };
         }
         None => {
@@ -344,13 +346,5 @@ pub(super) fn reconcile_known_video(
     if let Some(pct) = status.upload_percent {
         update_percent(pct, intent.video_size_bytes, checkpoint, hooks);
     }
-    checkpoint.draft_video_id = Some(known_id.to_string());
-    checkpoint.phase = StudioPhase::Submitted;
-    checkpoint.pause_reason = None;
-    let _ = hooks.mark_known(known_id, checkpoint);
-    let receipt = build_receipt(known_id, intent, checkpoint);
-    StudioOutcome::Complete {
-        receipt,
-        checkpoint: checkpoint.clone(),
-    }
+    complete_upload(known_id, intent, checkpoint.clone(), hooks)
 }

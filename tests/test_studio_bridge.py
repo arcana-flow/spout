@@ -223,10 +223,10 @@ class FakeBrowserSession:
 
     async def close_page(self, page: Any) -> None:
         self.closed_pages.append(page)
-        raise AssertionError("bridge must NEVER call BrowserSession.close_page()")
+        self.pages.remove(page)
 
     async def new_page(self, url: str | None = None) -> NodeBackedPage:
-        page = self._page_factory(url or "about:blank", len(self.pages) + 1)
+        page = self._page_factory(url or "about:blank", len(self.pages) + len(self.closed_pages) + 1)
         self.pages.append(page)
         return page
 
@@ -1249,6 +1249,25 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             })
             self.assertTrue(ready["live_verified"])
             self.assertEqual(ready["visibility"], "unlisted")
+            self.assertIsNone(ready["tab_id"])
+            session = factory.created_sessions[0]
+            self.assertEqual(
+                [page._target_id for page in session.closed_pages],
+                ["tab_status_empty", "tab_status_ready"],
+            )
+            self.assertIn("tab_orig", [page._target_id for page in session.pages])
+
+            async def fail_observation(*args):
+                raise RuntimeError("observation failed")
+
+            rt._wait_for_observation = fail_observation
+            with self.assertRaisesRegex(RuntimeError, "observation failed"):
+                await rt.query_status({
+                    "cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_EV_1",
+                    "tab_id": "closed_tab", "video_id": "vid_unlisted",
+                })
+            self.assertEqual(len(session.closed_pages), 3)
+            self.assertIn("tab_orig", [page._target_id for page in session.pages])
 
             await rt.detach()
 

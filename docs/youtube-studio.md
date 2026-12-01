@@ -6,7 +6,7 @@
 
 By default, `spout upload` uses the YouTube Studio browser workflow ([ADR 0005](adr/0005-youtube-studio-primary-route.md)). See the [API guide](youtube-api.md) for the explicit Data API route.
 
-1. **Prepare the Python environment for `slim` or a source build**. `full` already includes it:
+1. **Install the bridge dependencies into a Python 3.12 environment**.
    ```sh
    python -m pip install --require-hashes --only-binary=:all: -r bridge/requirements.lock
    ```
@@ -48,7 +48,7 @@ With Studio, `--title` and `--description` append to the existing fields. Repeat
 
 - `SPOUT_CDP_URL`: Default local loopback CDP endpoint URL for the Studio route.
 - `SPOUT_CDP_DISCOVERY_URLS`: Comma-separated local loopback CDP endpoints to probe during discovery.
-- `SPOUT_STUDIO_PYTHON`: Override the Python executable in either variant. `full` defaults to bundled Python. `slim` uses `python3` on Unix or `python` on Windows from `PATH`.
+- `SPOUT_STUDIO_PYTHON`: Select the Python executable. By default, Spout uses `python3` on Unix or `python` on Windows from `PATH`.
 - `SPOUT_STUDIO_BRIDGE_SCRIPT` / `SPOUT_STUDIO_BRIDGE_BIN`: Override the Studio bridge script or executable path. When relocating the bundled script, copy the entire `bridge/` directory so its runtime and DOM scripts are available.
 - `SPOUT_DECISION_MODEL_URL`, `SPOUT_DECISION_MODEL_API_KEY`, `SPOUT_DECISION_MODEL_NAME`: Optional Chat Completions or Google Decisions endpoint for the Studio decision role.
 - `SPOUT_GENERAL_MODEL_URL`, `SPOUT_GENERAL_MODEL_API_KEY`, `SPOUT_GENERAL_MODEL_NAME`: Optional Chat Completions or native Gemini endpoint for the Studio recovery role.

@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 //! Full-stack production-bridge end-to-end integration tests for ADR 0005.
 //!
 //! Unlike the offline fake-bridge tests in `tests/studio.rs`, every test in this file runs:
