@@ -24,13 +24,13 @@
         const stamp = String(value || "").trim();
         if (!/^\d{1,3}(?::\d{2}){1,3}$/.test(stamp)) return null;
         const parts = stamp.split(":").map(Number);
-        // Studio shows MM:SS:FF or HH:MM:SS:FF. Requested slots are whole seconds.
+        // Studio can snap a whole-second placement forward by one frame.
         const frame = parts.length >= 3 ? parts.pop() : 0;
-        return frame ? stamp : parts.reduce((total, part) => total * 60 + part, 0);
+        return frame > 1 ? stamp : parts.reduce((total, part) => total * 60 + part, 0);
     };
-    const rows = [...dialog.querySelectorAll('ytcp-ad-break-row, ytcp-video-ad-break, [data-ad-break-timestamp], [test-id="ad-break-row"]')]
+    const rows = [...dialog.querySelectorAll('.ad-break-row, ytcp-ad-break-row, ytcp-video-ad-break, [data-ad-break-timestamp], [test-id="ad-break-row"]')]
         .filter(isVisible);
-    const slots = (rows.length ? rows.map(row =>
+    const slots = (rows.length ? rows.filter(row => !/ad slot\s*\(automatic\)|广告位\s*[（(]\s*自动\s*[）)]/i.test(row.innerText || row.textContent)).map(row =>
         row.getAttribute("data-ad-break-timestamp") ||
         row.querySelector('[test-id="ad-break-timestamp"], .ad-break-timestamp, input')?.value ||
         row.querySelector('[test-id="ad-break-timestamp"], .ad-break-timestamp')?.textContent ||

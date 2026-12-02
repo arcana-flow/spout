@@ -4,7 +4,7 @@
         return JSON.stringify({ok: false, error: "blocking modal dialog: " + modal.text});
     }
     if (isFilePickerReady()) {
-        return JSON.stringify({ok: true, status: "ready"});
+        return JSON.stringify({ok: true, status: "ready", mutated: false});
     }
     let trigger = null;
     const headers = document.querySelectorAll("header, ytcp-header");
@@ -46,7 +46,7 @@
         }
     }
     if (!trigger) {
-        return JSON.stringify({ok: true, status: "waiting_for_trigger"});
+        return JSON.stringify({ok: true, status: "waiting_for_trigger", mutated: false});
     }
     trigger.click();
     const postTriggerModal = findBlockingModal();
@@ -55,13 +55,6 @@
     }
     if (isFilePickerReady()) {
         return JSON.stringify({ok: true, status: "ready"});
-    }
-    if (clickUploadMenuItem()) {
-        const postMenuModal = findBlockingModal();
-        if (postMenuModal) {
-            return JSON.stringify({ok: false, error: "blocking modal dialog: " + postMenuModal.text});
-        }
-        return JSON.stringify({ok: true, status: isFilePickerReady() ? "ready" : "clicked_menu"});
     }
     return JSON.stringify({ok: true, status: "waiting"});
 }

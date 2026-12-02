@@ -155,7 +155,7 @@ class NodeBackedPage:
         self._session_id = None  # Mirrors browser-use 0.13.14 new_page()/get_pages() lazy session_id!
         self.dom_state = dom_state
         self.file_input_selectors = file_input_selectors if file_input_selectors is not None else {
-            'input[type="file"][name="Filedata"], input[type="file"]',
+            'input[type="file"][name="Filedata"], ytcp-uploads-file-picker input[type="file"]',
             'input#file-loader[type="file"], input[type="file"][accept*="image"]',
         }
         self.uploaded_files: list[tuple[int, list[str]]] = []
@@ -303,6 +303,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             "bodyText": "45% uploaded",
             "confirmVideoId": "vid_real_rcpt1",
             "nodes": [
+                {"tag": "INPUT", "attrs": {"type": "file", "name": "Filedata"}},
                 {"tag": "YTCP-STEPPER", "children": [
                     {"tag": "DIV", "attrs": {"step-id": "MONETIZATION", "active": ""}},
                 ]},
@@ -333,6 +334,11 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             cancel_after_submit = False
 
             async def evaluate(self, js: str, *args: Any) -> str:
+                if self.uploaded_files:
+                    self.dom_state["nodes"] = [
+                        node for node in self.dom_state["nodes"]
+                        if node.get("attrs", {}).get("name") != "Filedata"
+                    ]
                 submitting = "Studio schedule changed before submission" in js
                 if submitting and self.change_schedule_on_submit:
                     time_input = next(node for node in self.dom_state["nodes"] if node["id"] == "time-of-day-trigger")
@@ -1306,6 +1312,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
         state = {
             "mon_dropdown_open": 0,
             "mon_done": False,
+            "mon_on_selected": False,
             "midroll_ineligible": False,
             "midroll_modal_ticks": 0,
             "midrolls": [],
@@ -1363,13 +1370,15 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 ]
                 if state["step"] == "monetization":
                     children.append({
-                        "tag": "BUTTON",
-                        "attrs": {"aria-label": "Edit video monetization status", "data-on-click": "open_mon_dd"},
-                        "text": "Select",
+                        "tag": "YTCP-VIDEO-MONETIZATION",
+                        "children": [{
+                            "tag": "YTCP-ICON-BUTTON",
+                            "attrs": {"role": "button", "aria-label": "修改视频创收状态", "data-on-click": "open_mon_dd"},
+                        }],
                     })
                     if state["mon_dropdown_open"] >= 3:
                         children.extend([
-                            {"tag": "TP-YT-PAPER-RADIO-BUTTON", "attrs": {"name": "ON", "role": "radio"}, "text": "On"},
+                            {"tag": "TP-YT-PAPER-RADIO-BUTTON", "checked": state["mon_on_selected"], "attrs": {"name": "ON", "role": "radio", "data-on-click": "select_mon_on"}, "text": "On"},
                             {"tag": "BUTTON", "attrs": {"aria-label": "Done", "data-on-click": "mon_done"}, "text": "Done"},
                         ])
                     if state["mon_done"]:
@@ -1394,7 +1403,11 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                         children.append({
                             "tag": "DIV", "attrs": {"role": "dialog", "aria-label": "Mid-roll ad slots"},
                             "children": [
-                                *({"tag": "INPUT", "value": slot[3:]} for slot in state["midrolls"]),
+                                {"tag": "DIV", "classes": ["ad-break-row"], "text": "广告位（自动）",
+                                 "children": [{"tag": "INPUT", "value": "4:29:05"}]},
+                                *({"tag": "DIV", "classes": ["ad-break-row"], "text": "广告位（手动）",
+                                   "children": [{"tag": "INPUT", "value": slot[3:-2] + "01"}]}
+                                  for slot in state["midrolls"]),
                                 {"tag": "INPUT", "id": "timeline", "value": state["midroll_input"]},
                                 {"tag": "YTCP-CHECKBOX-LIT", "checked": state["automatic_slots"],
                                  "attrs": {"role": "checkbox", "aria-label": "Automatic ad slots", "data-on-click": "enable_auto"}},
@@ -1410,9 +1423,11 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                     if state["ad_submit_ticks"] < 2:
                         submit_attrs["aria-disabled"] = "true"
                     children.extend([
-                        {"tag": "DIV", "checked": state["ad_none_checked"], "attrs": {
-                            "role": "checkbox", "aria-label": "None of the above", "data-on-click": "check_ad_none",
-                        }},
+                        {"tag": "YTCP-CHECKBOX-LIT", "text": "以上都没有", "children": [
+                            {"tag": "DIV", "checked": state["ad_none_checked"], "attrs": {
+                                "role": "checkbox", "aria-label": "以上都没有", "data-on-click": "check_ad_none",
+                            }},
+                        ]},
                         ({"tag": "DIV", "text": "Safe for ads"} if state["ad_submitted"] else
                          {"tag": "BUTTON", "attrs": submit_attrs, "text": "Submit rating"}),
                     ])
@@ -1439,6 +1454,7 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 runner = NODE_DOM_RUNNER.replace(
                     "if (this.attrs['data-on-click'] === 'switch_to_details') {",
                     """if (this.attrs['data-on-click'] === 'open_mon_dd') { global.__events.push('open_mon_dd'); }
+                    if (this.attrs['data-on-click'] === 'select_mon_on') { global.__events.push('select_mon_on'); }
                     if (this.attrs['data-on-click'] === 'mon_done') { global.__events.push('mon_done'); }
                     if (this.attrs['data-on-click'] === 'open_midrolls') { global.__events.push('open_midrolls'); }
                     if (this.attrs['data-on-click'] === 'save_midrolls') { global.__events.push('save_midrolls'); }
@@ -1468,6 +1484,8 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
                 for ev in out.get("events", []):
                     if ev == "open_mon_dd" and state["mon_dropdown_open"] == 0:
                         state["mon_dropdown_open"] = 1
+                    elif ev == "select_mon_on":
+                        state["mon_on_selected"] = True
                     elif ev == "mon_done":
                         state["mon_done"] = True
                     elif ev == "open_midrolls" and state["midroll_modal_ticks"] == 0:
@@ -1924,6 +1942,36 @@ class StudioBridgeProductionJsDomTest(unittest.TestCase):
             await rt_unrel.detach()
 
         self._run(scenario_unrelated())
+
+    def test_scheduled_submit_acknowledges_still_checking_notice(self) -> None:
+        dom = {
+            "url": "https://studio.youtube.com/channel/UC_CHK_1/videos/upload",
+            "ytcfgChannelId": "UC_CHK_1",
+            "nodes": [{
+                "tag": "TP-YT-PAPER-DIALOG",
+                "attrs": {"aria-modal": "true"},
+                "innerText": "We’re still checking your content\nCome back before your video is published on Dec 17, 2026.\nGot it",
+                "children": [{"tag": "YTCP-BUTTON", "id": "primary-action-button", "text": "Got it"}],
+            }],
+        }
+        factory = FakeBrowserSessionFactory(lambda url, idx: NodeBackedPage(f"target_{idx}", dom))
+        runtime = studio_runtime.StudioBridgeRuntime(browser_session_cls=factory)
+
+        async def scenario():
+            await runtime.attach({"cdp_url": "http://127.0.0.1:9222", "channel_id": "UC_CHK_1"})
+            page = factory.created_sessions[0].pages[0]
+            script = studio_runtime.PUBLICATION_CONFIRM_PUBLISH_ANYWAY_JS
+            self.assertFalse((await runtime._eval_json(page, script, False))["clicked"])
+            self.assertTrue((await runtime._eval_json(page, script, True))["clicked"])
+            self.assertEqual(page.dom_state["nodes"][0]["children"][0]["clicks"], 1)
+            notice = page.dom_state["nodes"][0]
+            notice["innerText"] = "我们仍在检查你的内容\n请在你的视频于 2026年12月17日发布之前保持关注，以便确保没有任何问题。\n知道了"
+            notice["children"][0]["text"] = "知道了"
+            self.assertTrue((await runtime._eval_json(page, script, True))["clicked"])
+            self.assertEqual(page.dom_state["nodes"][0]["children"][0]["clicks"], 2)
+            await runtime.detach()
+
+        self._run(scenario())
 
     def test_submit_timeout_budget_reload_waits_for_new_doc_and_dismiss_restricts_ok(self) -> None:
         if not shutil.which("node"):

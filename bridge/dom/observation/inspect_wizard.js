@@ -125,7 +125,7 @@
             channelId = spVideo.channelId;
         }
         const isStillProcessingDialog = receiptDialog.tagName === "YTCP-UPLOADS-STILL-PROCESSING-DIALOG";
-        const hasPositiveReceipt = /video published|video saved|video scheduled|your video will be published|your video is set to (?:private|unlisted|public)|视频已发布|视频已保存|视频已设为定时发布|视频将于.+发布|你的视频已设为(?:私享|不公开列出|公开)|影片已發布|影片已儲存|你的影片已設為(?:私人|不公開|公開)/i.test(dText)
+        const hasPositiveReceipt = /video published|video saved|video scheduled|your video will be published|your video is set to (?:private|unlisted|public)|视频已发布|视频已保存|视频已设为定时发布|视频将于.+(?:发布|设为公开)|你的视频已设为(?:私享|不公开列出|公开)|影片已發布|影片已儲存|你的影片已設為(?:私人|不公開|公開)/i.test(dText)
             || (isStillProcessingDialog && /video processing|still processing.*(?:private|unlisted|public) video|正在处理视频|系统仍在处理你(?:私享|不公开列出|公开)视频|正在處理影片|系統仍在處理你(?:私人|不公開|公開)影片/i.test(dText));
         const isDraftOnly = explicitStillDraft
             || (/\bdraft\b|草稿/i.test(dText) && !explicitNonDraft && !/video published|video scheduled|视频已发布|视频已设为定时发布|影片已發布/i.test(dText));
@@ -276,13 +276,16 @@
         scheduleTz = zEl ? (zEl.value || zEl.getAttribute("data-timezone-offset") || zEl.textContent || "").trim() || null : null;
     } else {
         const scheduleRadio = firstVisible(stepScope, '#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"]');
-        const scheduleSelected = Boolean(scheduleRadio && isCheckedRadio(scheduleRadio));
+        const scheduleSelected = Boolean(scheduleRadio && isCheckedRadio(scheduleRadio))
+            || Boolean(firstVisible(stepScope, '#publish-from-private-non-sponsor-selector'));
         const dateInput = firstVisible(stepScope, '#datepicker-trigger input, ytcp-date-picker input, input[aria-label*="date" i], input[aria-label*="日期"]');
-        const timeInput = firstVisible(stepScope, '#time-of-day-trigger input, input[aria-label*="time" i], input[aria-label*="时间"], input[aria-label*="時間"]');
+        const timeInput = firstVisible(stepScope, '#time-of-day-trigger input, #time-of-day-container input, input[aria-label*="time" i], input[aria-label*="时间"], input[aria-label*="時間"]');
         const tzEl = firstVisible(stepScope, '#timezone-select-button, ytcp-timezone-select, select[aria-label*="time zone" i], select[aria-label*="时区"], select[aria-label*="時區"], .timezone-label, [aria-label*="time zone" i], [aria-label*="时区"]');
-        scheduleDate = scheduleSelected && dateInput ? (dateInput.value || dateInput.textContent || "").trim() || null : null;
+        const dateDisplay = dateInput || firstVisible(stepScope, '#datepicker-trigger [role="button"]');
+        scheduleDate = scheduleSelected && dateDisplay ? (dateDisplay.value || dateDisplay.textContent || "").trim() || null : null;
         scheduleTime = scheduleSelected && timeInput ? (timeInput.value || timeInput.textContent || "").trim() || null : null;
-        scheduleTz = scheduleSelected && tzEl ? (tzEl.value || tzEl.getAttribute("data-timezone-offset") || tzEl.textContent || "").trim() || null : null;
+        const localTimezone = firstVisible(stepScope, 'ytcp-datetime-picker yt-icon[aria-label*="GMT"], ytcp-datetime-picker yt-icon[aria-label*="格林尼治"]');
+        scheduleTz = scheduleSelected && tzEl ? (tzEl.value || tzEl.getAttribute("data-timezone-offset") || localTimezone?.getAttribute("aria-label") || tzEl.textContent || "").trim() || null : null;
     }
 
     // Detect predefined multi-branch options when multiple selectable branches are present.
@@ -308,7 +311,7 @@
     }
 
     let dialogText = null;
-    const midrollLabels = ["mid-roll ad slots", "插播广告时段", "插播广告位", "插播廣告時段", "片中廣告時段"];
+    const midrollLabels = ["mid-roll ad slots", "中贴片广告位", "插播广告时段", "插播广告位", "插播廣告時段", "片中廣告時段"];
     const normDlg = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
     const midrollDlg = [...document.querySelectorAll('[role="dialog"], dialog, tp-yt-paper-dialog')].find(el => {
         if (!isVisible(el)) return false;
@@ -324,6 +327,8 @@
         'ytcp-dialog[open], tp-yt-paper-dialog[aria-modal="true"], tp-yt-paper-dialog[opened], [role="dialog"], dialog[open]'
     )) {
         if (dlg === receiptDialog || dlg === wizardRoot || dlg === midrollDlg) continue;
+        if (wizardStep === "monetization" && dlg.closest?.('ytcp-video-monetization-edit-dialog')) continue;
+        if (scheduleDate && dlg.querySelector('ytcp-scrollable-calendar#calendar')) continue;
         if (receiptDialog && receiptDialog.contains && receiptDialog.contains(dlg)) continue;
         if (wizardRoot && wizardRoot.contains && wizardRoot.contains(dlg) && dlg.id === "dialog") continue;
         if (midrollDlg && midrollDlg.contains && midrollDlg.contains(dlg)) continue;

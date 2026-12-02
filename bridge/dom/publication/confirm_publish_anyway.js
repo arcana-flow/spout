@@ -1,4 +1,4 @@
-() => {
+(scheduled) => {
 /* studio-wizard-helpers */
     const modal = findBlockingModal();
     if (!modal) {
@@ -21,6 +21,16 @@
         "仍要儲存",
     ]);
     const dlg = modal.element;
+    const scheduledNotice = (/still checking your content/i.test(modal.text)
+        && /come back before your video is published/i.test(dlg.innerText))
+        || (/我们仍在检查你的内容/.test(modal.text) && /请在你的视频于.+发布之前保持关注/.test(dlg.innerText));
+    if (scheduled && scheduledNotice) {
+        const acknowledge = dlg.querySelector('#primary-action-button');
+        if (isUsable(acknowledge) && /^(?:got it|知道了)$/.test(norm(acknowledge.innerText || acknowledge.textContent))) {
+            acknowledge.click();
+            return JSON.stringify({ok: true, clicked: true});
+        }
+    }
     const directBtn = dlg.querySelector('#publish-anyway-button, [test-id="publish-anyway-button"]');
     if (directBtn && isVisible(directBtn) && !isDisabled(directBtn)) {
         directBtn.click();

@@ -24,6 +24,9 @@ class FakeElement {
     this.value = spec.value !== undefined ? spec.value : '';
     this.checked = Boolean(spec.checked);
     this.disabled = Boolean(spec.disabled);
+    this.complete = Boolean(spec.src);
+    this.naturalWidth = spec.src ? 320 : 0;
+    this.src = spec.src || '';
     this.videoId = spec.videoId !== undefined ? spec.videoId : undefined;
     this.video = spec.video !== undefined ? spec.video : undefined;
     this.rect = spec.rect !== undefined ? spec.rect : null;
@@ -330,6 +333,12 @@ const buildNodes = () => {
         text: 'Select files'
       });
     } else if (state.wizard_open) {
+      if (state.thumbnail_files.length) {
+        dlgChildren.push({
+          tag: 'YTCP-VIDEO-THUMBNAIL-EDITOR',
+          children: [{ tag: 'IMG', src: 'https://example.test/custom-thumbnail.png' }]
+        });
+      }
       const steps = state.monetized
         ? [
             ['DETAILS', 'details'],
@@ -420,7 +429,8 @@ const buildNodes = () => {
         if (state.mon_dropdown_ticks >= 2) {
           dlgChildren.push({
             tag: 'TP-YT-PAPER-RADIO-BUTTON',
-            attrs: { name: 'MONETIZATION_ON' },
+            checked: state.mon_on_selected,
+            attrs: { name: 'MONETIZATION_ON', 'data-hook': 'select_mon_on' },
             text: 'On'
           });
           dlgChildren.push({
@@ -636,6 +646,7 @@ global.__hooks = {
   pick_mfk: () => { state.audience = 'made_for_kids'; },
   pick_not_mfk: () => { state.audience = 'not_made_for_kids'; },
   open_mon_dd: () => { if (state.mon_dropdown_ticks === 0) state.mon_dropdown_ticks = 1; },
+  select_mon_on: () => { state.mon_on_selected = true; },
   mon_done: () => { state.mon_done = true; state.mon_configure_calls = (state.mon_configure_calls || 0) + 1; },
   branch_auto: () => { state.branch_selected = 'auto_midrolls'; },
   open_midrolls: () => {

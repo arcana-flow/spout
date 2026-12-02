@@ -232,16 +232,19 @@
     const dateInput = firstVisibleLive('#datepicker-trigger input, ytcp-date-picker input, [test-id="schedule-date"], input[aria-label*="date" i], input[aria-label*="日期"]');
     const timeInput = firstVisibleLive('#time-of-day-trigger input, [test-id="schedule-time"], input[aria-label*="time" i], input[aria-label*="时间"], input[aria-label*="時間"]');
     const tzEl = firstVisibleLive('#timezone-select-button, ytcp-timezone-select, .timezone-label, [test-id="schedule-timezone"], select[aria-label*="time zone" i], select[aria-label*="时区"]');
-    const scheduleDate = dateInput ? (dateInput.value || dateInput.textContent || "").trim() : null;
-    const scheduleTime = timeInput ? (timeInput.value || timeInput.textContent || "").trim() : null;
-    const scheduleTz = tzEl ? (tzEl.value || tzEl.getAttribute("data-timezone-offset") || tzEl.textContent || "").trim() : null;
+    const localizedSchedule = shareText.match(/视频将于\s*(\d{4}年\s*\d{1,2}月\s*\d{1,2}日)\s+(\d{1,2}:\d{2})\s*设为公开/);
+    const scheduleDate = localizedSchedule?.[1] || (dateInput ? (dateInput.value || dateInput.textContent || "").trim() : null);
+    const scheduleTime = localizedSchedule?.[2] || (timeInput ? (timeInput.value || timeInput.textContent || "").trim() : null);
+    const localTimezone = firstVisibleLive('ytcp-datetime-picker yt-icon[aria-label*="格林尼治"]');
+    const scheduleTz = tzEl ? (tzEl.value || tzEl.getAttribute("data-timezone-offset")
+        || (localizedSchedule && localTimezone?.getAttribute("aria-label")) || tzEl.textContent || "").trim() : null;
 
     let publishState = null;
     const pubBadge = document.querySelector('[test-id="publish-status"], .publish-status');
     if (shareStillDraft || (inOpenDraftWizard && !openShareDialog)) {
         publishState = "draft";
-    } else if (openShareDialog && (shareNonDraft || /video processing|still processing.*(?:private|unlisted|public) video|正在处理视频|系统仍在处理你(?:私享|不公开列出|公开)视频|video saved|video published|video scheduled|your video will be published|视频将于.+发布|视频已保存|视频已发布|视频已设为定时发布/i.test(shareText))) {
-        if (/your video will be published|视频将于.+发布|video scheduled|\bscheduled\b|已设为定时发布|定时发布|已排程/i.test(shareText)) publishState = "scheduled";
+    } else if (openShareDialog && (shareNonDraft || /video processing|still processing.*(?:private|unlisted|public) video|正在处理视频|系统仍在处理你(?:私享|不公开列出|公开)视频|video saved|video published|video scheduled|your video will be published|视频将于.+(?:发布|设为公开)|视频已保存|视频已发布|视频已设为定时发布/i.test(shareText))) {
+        if (/your video will be published|视频将于.+(?:发布|设为公开)|video scheduled|\bscheduled\b|已设为定时发布|定时发布|已排程/i.test(shareText)) publishState = "scheduled";
         else if (visibility === "public" || /video published|视频已发布|影片已發布/i.test(shareText)) publishState = "published";
         else publishState = "saved";
     } else if (pubBadge && (pubBadge.textContent || "").trim()) {

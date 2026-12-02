@@ -44,7 +44,7 @@
         el && (el.hasAttribute("checked") || el.getAttribute("aria-checked") === "true" || el.checked === true)
     );
     const isUsable = (el) => Boolean(el && !isNav(el) && isVisible(el) && !isDisabled(el));
-    const midrollDialogLabels = ["mid-roll ad slots", "插播广告时段", "插播广告位", "插播廣告時段", "片中廣告時段"];
+    const midrollDialogLabels = ["mid-roll ad slots", "中贴片广告位", "插播广告时段", "插播广告位", "插播廣告時段", "片中廣告時段"];
     const midrollDialog = () => [...document.querySelectorAll('[role="dialog"], dialog, tp-yt-paper-dialog')]
         .find(el => isVisible(el) && (
             midrollDialogLabels.includes(norm(el.getAttribute("aria-label")))

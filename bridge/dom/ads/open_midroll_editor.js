@@ -11,7 +11,8 @@
                     if (midrollDialog()) {
                         return JSON.stringify({ok: true, status: 'editor_open'});
                     }
-                    const manageBtn = firstUsable('#manage-midrolls-button, [test-id="manage-midrolls"]')
+                    const manageBtn = firstUsable('#place-manually-button button')
+                        || firstUsable('#manage-midrolls-button, [test-id="manage-midrolls"]')
                         || Array.from(document.querySelectorAll('ytcp-uploads-dialog button, ytcp-uploads-dialog [role="button"], ytcp-uploads-dialog ytcp-button'))
                             .find(el => isUsable(el) && [el.textContent, el.getAttribute('aria-label')]
                                 .some(label => ['review mid-roll placement', 'manage ad slots', '管理广告位', '管理广告时段', '管理廣告時段'].includes(norm(label))));
