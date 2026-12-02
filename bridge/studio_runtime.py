@@ -449,7 +449,7 @@ class StudioBridgeRuntime:
         effective_timeout = (
             timeout
             if timeout is not None
-            else (10 if bounded else STUDIO_OPERATION_TIMEOUT)
+            else (10 if bounded else STUDIO_UI_WAIT_TIMEOUT)
         )
         deadline = asyncio.get_running_loop().time() + effective_timeout
         delay = max(interval, 0.001)

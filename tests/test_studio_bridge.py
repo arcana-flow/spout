@@ -96,7 +96,7 @@ class StudioPollingTest(unittest.IsolatedAsyncioTestCase):
             elapsed += delay
 
         with (
-            patch.object(studio_runtime, "STUDIO_OPERATION_TIMEOUT", 15),
+            patch.object(studio_runtime, "STUDIO_UI_WAIT_TIMEOUT", 15),
             patch.object(asyncio, "get_running_loop", return_value=SimpleNamespace(time=now)),
             patch.object(asyncio, "sleep", side_effect=sleep),
         ):
