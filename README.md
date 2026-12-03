@@ -14,6 +14,10 @@ Spout is a command-line tool for uploading videos to YouTube. The default workfl
 
    On Windows PowerShell, use `.\spout.exe` in place of `./spout`.
 
+## Bilibili category catalogs
+
+Rust callers can enumerate `bilibili::categories::LEGACY_CATEGORIES` and `bilibili::categories::CONTENT_CATEGORIES` without credentials or network access. Both catalogs support serialization. Use a child ID from the traditional catalog for `BilibiliSubmit::tid`. The newer catalog contains the web form's `human_type2` IDs.
+
 ## Bilibili chapters
 
 For Bilibili Web submissions, pass `--chapters-file` with a UTF-8 timeline such as:

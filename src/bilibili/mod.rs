@@ -1,6 +1,7 @@
 //! Blocking Bilibili UPOS upload and archive submission client.
 
 pub mod auth;
+pub mod categories;
 pub(crate) mod chapters;
 mod charging;
 mod draft;
