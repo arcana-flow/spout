@@ -2914,8 +2914,8 @@ mod tests {
         };
         #[cfg(windows)]
         let cmd = {
-            let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            let mut c = Command::new("python");
+            c.args(["-c", "import time; time.sleep(10)"]);
             c
         };
         let start = Instant::now();
@@ -2923,7 +2923,8 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(
             err.to_string()
-                .contains("timed out waiting for worker readiness")
+                .contains("timed out waiting for worker readiness"),
+            "{err}"
         );
     }
 
