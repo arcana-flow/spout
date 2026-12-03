@@ -14,6 +14,8 @@ use super::execution::{
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthListOutput {
     pub channels: Vec<ChannelInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bilibili_channels: Vec<ChannelInfo>,
 }
 
 /// Worker readiness reported after persisting a background or retry job.
@@ -135,7 +137,15 @@ impl JobView {
             .map(str::to_string);
         let studio_url = result_studio_url
             .or_else(|| receipt.as_ref().map(|r| r.studio_url.clone()))
-            .or_else(|| video_id.as_deref().map(upload::studio_edit_url));
+            .or_else(|| {
+                if route == UploadRoute::Upos {
+                    video_id.as_ref().map(|_| {
+                        "https://member.bilibili.com/platform/upload-manager/article".to_string()
+                    })
+                } else {
+                    video_id.as_deref().map(upload::studio_edit_url)
+                }
+            });
 
         let result_ads_skipped = job
             .result
@@ -241,13 +251,16 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
-pub fn print_auth_list_text(channels: &[ChannelInfo]) {
-    if channels.is_empty() {
+pub fn print_auth_list_text(youtube: &[ChannelInfo], bilibili: &[ChannelInfo]) {
+    if youtube.is_empty() && bilibili.is_empty() {
         println!("No authorized channels.");
         return;
     }
-    for ch in channels {
+    for ch in youtube {
         println!("{}\t{}", ch.id, ch.name);
+    }
+    for ch in bilibili {
+        println!("{}\t{}\t[bilibili]", ch.id, ch.name);
     }
 }
 

@@ -67,16 +67,36 @@ pub struct AuthArgs {
 /// Subcommands under `spout auth`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuthCommand {
-    /// Authorize a channel via browser OAuth.
+    /// Authorize a channel on a platform.
     Login(AuthLoginArgs),
 
     /// List authorized channels.
-    List,
+    List(AuthListArgs),
+}
+
+/// Arguments for `spout auth list`.
+#[derive(Debug, Clone, PartialEq, Eq, Args, Default)]
+pub struct AuthListArgs {
+    /// Filter authorized channels by platform.
+    #[arg(long, value_enum)]
+    pub platform: Option<Platform>,
 }
 
 /// Arguments for `spout auth login`.
 #[derive(Debug, Clone, PartialEq, Eq, Args, Default)]
 pub struct AuthLoginArgs {
+    /// Target platform (`youtube` or `bilibili`).
+    #[arg(long, value_enum, default_value_t = Platform::YouTube)]
+    pub platform: Platform,
+
+    /// Import Bilibili credentials from a cookies JSON file instead of TV QR login.
+    #[arg(long = "cookie-file", value_name = "PATH")]
+    pub cookie_file: Option<PathBuf>,
+
+    /// Optional HTTP/SOCKS proxy URL for Bilibili login.
+    #[arg(long, value_name = "URL")]
+    pub proxy: Option<String>,
+
     /// Request optional youtubepartner scope for Content ID ad slots.
     #[arg(long)]
     pub partner: bool,
@@ -97,6 +117,17 @@ pub enum Platform {
     #[default]
     #[value(name = "youtube")]
     YouTube,
+    #[value(name = "bilibili")]
+    Bilibili,
+}
+
+/// Bilibili copyright type for CLI parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BilibiliCopyrightArg {
+    #[default]
+    Original,
+    Reprint,
 }
 
 /// Selected upload route for a job.
@@ -106,6 +137,7 @@ pub enum UploadRoute {
     #[default]
     Studio,
     Api,
+    Upos,
 }
 
 impl UploadRoute {
@@ -113,6 +145,7 @@ impl UploadRoute {
         match self {
             Self::Studio => "studio",
             Self::Api => "api",
+            Self::Upos => "upos",
         }
     }
 }
@@ -154,7 +187,7 @@ pub struct UploadArgs {
     #[arg(long, value_enum, conflicts_with = "api")]
     pub audience: Option<Audience>,
 
-    /// Scheduled publication time at minute precision (RFC 3339 with timezone/UTC offset, Studio only).
+    /// Scheduled publication time at minute precision (RFC 3339 with timezone/UTC offset).
     #[arg(long = "publish-at", value_name = "RFC3339", conflicts_with = "api")]
     pub publish_at: Option<String>,
 
@@ -174,18 +207,99 @@ pub struct UploadArgs {
     #[arg(long = "content-owner", requires = "api")]
     pub content_owner: Option<String>,
 
+    /// Bilibili partition ID (required for `--platform bilibili`).
+    #[arg(long)]
+    pub tid: Option<u16>,
+
+    /// Bilibili v2 partition ID (optional).
+    #[arg(long = "tid-v2")]
+    pub tid_v2: Option<u32>,
+
+    /// Bilibili video tag (repeatable or comma-separated; required for `--platform bilibili`).
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+
+    /// Bilibili copyright mode (`original` or `reprint`).
+    #[arg(long, value_enum)]
+    pub copyright: Option<BilibiliCopyrightArg>,
+
+    /// Bilibili reprint source description/URL (required when `--copyright reprint`).
+    #[arg(long)]
+    pub source: Option<String>,
+
+    /// Bilibili space dynamic message.
+    #[arg(long)]
+    pub dynamic: Option<String>,
+
+    /// Bilibili disallow reprint flag (`no_reprint=1`).
+    #[arg(long = "no-reprint")]
+    pub no_reprint: bool,
+
+    /// Bilibili Dolby audio flag.
+    #[arg(long)]
+    pub dolby: bool,
+
+    /// Bilibili Hi-Res audio flag.
+    #[arg(long)]
+    pub hires: bool,
+
+    /// Bilibili charging exclusive flag.
+    #[arg(long = "charging-pay")]
+    pub charging_pay: bool,
+
+    /// Bilibili curated comments flag (App submit API only).
+    #[arg(long = "up-selection-reply")]
+    pub up_selection_reply: bool,
+
+    /// Bilibili close comments flag (App submit API only).
+    #[arg(long = "up-close-reply")]
+    pub up_close_reply: bool,
+
+    /// Bilibili close danmu flag (App submit API only).
+    #[arg(long = "up-close-danmu")]
+    pub up_close_danmu: bool,
+
+    /// Extra JSON fields merged into Bilibili submission payload.
+    #[arg(long = "extra-fields", value_name = "JSON")]
+    pub extra_fields: Option<String>,
+
+    /// Bilibili UPOS upload line (`auto`, `bldsa`, `bda2`, `tx`, `txa`, `alia`, `estx`, `akbd`, etc.).
+    #[arg(long)]
+    pub line: Option<String>,
+
+    /// Bilibili concurrent chunk upload workers (default: 3).
+    #[arg(long, default_value_t = 3)]
+    pub limit: usize,
+
+    /// Bilibili UPOS chunk size override in bytes.
+    #[arg(long = "chunk-size")]
+    pub chunk_size: Option<usize>,
+
+    /// Bilibili archive submission endpoint (`web`, `app`, or `bcut`; default: `web`).
+    #[arg(long = "submit-api")]
+    pub submit_api: Option<String>,
+
+    /// Optional HTTP/SOCKS proxy URL for Bilibili uploads.
+    #[arg(long, value_name = "URL")]
+    pub proxy: Option<String>,
+
     /// Queue the upload to run in the background.
     #[arg(long)]
     pub background: bool,
 }
 
 impl UploadArgs {
-    /// Returns the selected upload route (YouTube Studio by default; API only with `--api`).
+    /// Returns the selected upload route for the target platform.
     pub fn route(&self) -> UploadRoute {
-        if self.api {
-            UploadRoute::Api
-        } else {
-            UploadRoute::Studio
+        match self.platform {
+            Platform::YouTube => {
+                if self.api {
+                    UploadRoute::Api
+                } else {
+                    UploadRoute::Studio
+                }
+            }
+            Platform::Bilibili => UploadRoute::Upos,
         }
     }
 }
@@ -551,6 +665,9 @@ mod tests {
             login_opts.command,
             Command::Auth(AuthArgs {
                 command: AuthCommand::Login(AuthLoginArgs {
+                    platform: Platform::YouTube,
+                    cookie_file: None,
+                    proxy: None,
                     partner: true,
                     channel_id: Some("UC_99".to_string()),
                     timeout_secs: Some(45),
@@ -563,7 +680,28 @@ mod tests {
         assert_eq!(
             list.command,
             Command::Auth(AuthArgs {
-                command: AuthCommand::List,
+                command: AuthCommand::List(AuthListArgs::default()),
+            })
+        );
+
+        let bili_login = Cli::try_parse_from([
+            "spout",
+            "auth",
+            "login",
+            "--platform",
+            "bilibili",
+            "--cookie-file",
+            "cookies.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            bili_login.command,
+            Command::Auth(AuthArgs {
+                command: AuthCommand::Login(AuthLoginArgs {
+                    platform: Platform::Bilibili,
+                    cookie_file: Some(PathBuf::from("cookies.json")),
+                    ..AuthLoginArgs::default()
+                }),
             })
         );
     }
@@ -588,6 +726,25 @@ mod tests {
                 thumbnail: None,
                 ad_slots: Vec::new(),
                 content_owner: None,
+                tid: None,
+                tid_v2: None,
+                tags: Vec::new(),
+                copyright: None,
+                source: None,
+                dynamic: None,
+                no_reprint: false,
+                dolby: false,
+                hires: false,
+                charging_pay: false,
+                up_selection_reply: false,
+                up_close_reply: false,
+                up_close_danmu: false,
+                extra_fields: None,
+                line: None,
+                limit: 3,
+                chunk_size: None,
+                submit_api: None,
+                proxy: None,
                 background: false,
             })
         );
@@ -637,9 +794,57 @@ mod tests {
                 thumbnail: Some(PathBuf::from("thumb.png")),
                 ad_slots: vec![15, 90],
                 content_owner: None,
+                tid: None,
+                tid_v2: None,
+                tags: Vec::new(),
+                copyright: None,
+                source: None,
+                dynamic: None,
+                no_reprint: false,
+                dolby: false,
+                hires: false,
+                charging_pay: false,
+                up_selection_reply: false,
+                up_close_reply: false,
+                up_close_danmu: false,
+                extra_fields: None,
+                line: None,
+                limit: 3,
+                chunk_size: None,
+                submit_api: None,
+                proxy: None,
                 background: true,
             })
         );
+
+        let bili_full = Cli::try_parse_from([
+            "spout",
+            "upload",
+            "clip.mp4",
+            "--platform",
+            "bilibili",
+            "--tid",
+            "17",
+            "--tag",
+            "gaming,rust",
+            "--visibility",
+            "public",
+            "--line",
+            "bda2",
+            "--limit",
+            "4",
+            "--submit-api",
+            "web",
+        ])
+        .unwrap();
+        match bili_full.command {
+            Command::Upload(args) => {
+                assert_eq!(args.route(), UploadRoute::Upos);
+                assert_eq!(args.tid, Some(17));
+                assert_eq!(args.limit, 4);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let api_full = Cli::try_parse_from([
             "spout",

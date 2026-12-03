@@ -45,6 +45,7 @@ fn sample_payload(video_path: PathBuf, thumb_path: Option<PathBuf>) -> JobPayloa
         task_token: None,
         ad_slots: vec![],
         content_owner: None,
+        bilibili: None,
         snapshots: UploadSourceSnapshots {
             video: SourceFileSnapshot {
                 canonical_path: video_path,

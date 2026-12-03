@@ -13,8 +13,13 @@ use crate::upload::{self, Checkpoint, Hooks, Outcome, Stage, Submit, Visibility}
 
 use super::UploadClientConfig;
 
+mod bilibili;
 mod studio;
 
+pub use bilibili::{
+    BilibiliJobPayload, build_bilibili_client_from_env, parse_bilibili_checkpoint,
+    prepare_bilibili_retry_checkpoint,
+};
 use studio::{execute_studio_job_with_store, prepare_studio_retry_checkpoint};
 pub use studio::{parse_studio_checkpoint, parse_studio_receipt, resolve_studio_checkpoint};
 
@@ -47,6 +52,8 @@ pub struct JobPayload {
     pub ad_slots: Vec<u64>,
     #[serde(default)]
     pub content_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bilibili: Option<BilibiliJobPayload>,
     pub snapshots: UploadSourceSnapshots,
 }
 
@@ -500,6 +507,15 @@ pub fn prepare_retry_checkpoint(
         );
     }
 
+    if job_route(source) == UploadRoute::Upos {
+        if audience_override.is_some() {
+            return Err(QueueError::InvalidInput(
+                "--audience is only supported on the YouTube Studio route".to_string(),
+            ));
+        }
+        return prepare_bilibili_retry_checkpoint(source, next_creation, confirmed_no_video);
+    }
+
     if audience_override.is_some() {
         return Err(QueueError::InvalidInput(
             "--audience is only supported on the YouTube Studio route".to_string(),
@@ -737,6 +753,13 @@ pub fn execute_upload_job(
                 _ => None,
             };
             execute_studio_job_with_store(running, &payload, on_pct)
+        }
+        UploadRoute::Upos => {
+            let on_bytes = match progress {
+                Some(ProgressCallback::Bytes(cb)) => Some(cb),
+                _ => None,
+            };
+            bilibili::execute_bilibili_job_with_store(running, &payload, on_bytes)
         }
         UploadRoute::Api => {
             let owned_cfg;
