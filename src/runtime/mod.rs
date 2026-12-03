@@ -12,9 +12,14 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::auth::{self, AuthError, ChannelInfo, LoginOptions, WorkerReadyPayload};
+use crate::bilibili::{
+    BilibiliCredentials, BilibiliSubmit, Copyright as BilibiliCopyright, SubmitApi, UploadLine,
+    Visibility as BilibiliVisibility, submit::validate_submit as validate_bilibili_submit,
+};
 use crate::cli::{
-    AuthCommand, AuthLoginArgs, AuthWorkerArgs, Cli, Command, Platform, SourceFileError,
-    UploadArgs, UploadRoute, UploadSourceSnapshots,
+    AuthCommand, AuthListArgs, AuthLoginArgs, AuthWorkerArgs, BilibiliCopyrightArg, Cli, Command,
+    Platform, SourceFileError, UploadArgs, UploadRoute, UploadSourceSnapshots,
+    Visibility as CliVisibility,
 };
 use crate::queue::{EnsureWorkerResult, Job, JobStatus, Queue, QueueError};
 use crate::studio::cdp::resolve_cdp_endpoint;
@@ -23,7 +28,10 @@ use crate::studio::schedule::parse_publish_at;
 use crate::studio::validator::is_valid_channel_id;
 use crate::upload::YouTube;
 
-use execution::{BlockedInfo, JobPayload, ProgressCallback, execute_upload_job, resolve_title};
+use execution::{
+    BilibiliJobPayload, BlockedInfo, JobPayload, ProgressCallback, build_bilibili_client_from_env,
+    execute_upload_job, resolve_title,
+};
 use output::{
     AuthListOutput, ErrorOutput, JobView, QueuedJobOutput, WorkerReadiness, print_auth_list_text,
     print_job_text, print_json, print_queued_job_text,
@@ -252,10 +260,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, RuntimeError> {
     match cli.command {
         Command::Auth(auth_args) => match auth_args.command {
             AuthCommand::Login(args) => handle_auth_login(args, json_mode),
-            AuthCommand::List => handle_auth_list(json_mode),
+            AuthCommand::List(args) => handle_auth_list(args, json_mode),
         },
         Command::AuthWorker(args) => handle_auth_worker(args),
-        Command::Upload(args) => handle_upload(args, json_mode),
+        Command::Upload(args) => handle_upload(*args, json_mode),
         Command::Jobs(jobs_args) => jobs::handle(jobs_args.command, json_mode),
         Command::QueueWorker => handle_queue_worker(),
         Command::CheckStudioRuntime => {
@@ -392,6 +400,10 @@ fn format_channel_choices(channels: &[ChannelInfo]) -> String {
 }
 
 fn handle_auth_login(args: AuthLoginArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
+    if args.platform == Platform::Bilibili {
+        return handle_bilibili_auth_login(args, json_mode);
+    }
+
     let default_partner_scope = parse_bool_env("SPOUT_YOUTUBE_PARTNER_SCOPE")?;
     let timeout = match args.timeout_secs {
         Some(secs) => {
@@ -429,6 +441,77 @@ fn handle_auth_login(args: AuthLoginArgs, json_mode: bool) -> Result<ExitCode, R
         "Authorized channel: {} ({})",
         result.channel.name, result.channel.id
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_bilibili_auth_login(
+    args: AuthLoginArgs,
+    json_mode: bool,
+) -> Result<ExitCode, RuntimeError> {
+    let client = build_bilibili_client_from_env(args.proxy.as_deref())
+        .map_err(RuntimeError::InvalidInput)?;
+
+    let creds = if let Some(cookie_path) = args.cookie_file {
+        let raw = std::fs::read_to_string(&cookie_path).map_err(|e| {
+            RuntimeError::InvalidInput(format!(
+                "failed to read Bilibili cookie file {}: {e}",
+                cookie_path.display()
+            ))
+        })?;
+        let mut creds = BilibiliCredentials::from_json_str(&raw)
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        let (mid, uname) = client
+            .fetch_my_info(&creds)
+            .map_err(|e| RuntimeError::InvalidInput(format!("cookie verification failed: {e}")))?;
+        creds.mid = mid;
+        creds.uname = uname;
+        creds
+    } else {
+        let timeout_secs = args.timeout_secs.unwrap_or(180);
+        if timeout_secs == 0 || timeout_secs > MAX_AUTH_TIMEOUT_SECS {
+            return Err(RuntimeError::InvalidInput(format!(
+                "--timeout-secs must be between 1 and {MAX_AUTH_TIMEOUT_SECS}"
+            )));
+        }
+        let session = client.request_tv_qrcode().map_err(|e| {
+            RuntimeError::Internal(format!("failed to request Bilibili QR code: {e}"))
+        })?;
+        if json_mode {
+            eprintln!("Scan Bilibili QR URL to authorize: {}", session.url);
+        } else {
+            println!(
+                "Scan this URL with the Bilibili app to authorize Spout:\n{}",
+                session.url
+            );
+            let _ = io::stdout().flush();
+        }
+        client
+            .poll_tv_qrcode(&session.auth_code, Duration::from_secs(timeout_secs))
+            .map_err(|e| RuntimeError::InvalidInput(format!("Bilibili QR login failed: {e}")))?
+    };
+
+    auth::save_bilibili_credentials(&creds)?;
+    let channel = ChannelInfo {
+        id: creds.mid.clone(),
+        name: creds.uname.clone(),
+    };
+    if json_mode {
+        #[derive(Serialize)]
+        struct BiliAuthOut<'a> {
+            platform: &'static str,
+            channel: &'a ChannelInfo,
+        }
+        print_json(&BiliAuthOut {
+            platform: "bilibili",
+            channel: &channel,
+        })
+        .map_err(RuntimeError::Internal)?;
+    } else {
+        println!(
+            "Authorized Bilibili account: {} ({})",
+            channel.name, channel.id
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -523,12 +606,33 @@ fn select_channel_interactively(channels: &[ChannelInfo]) -> Result<usize, AuthE
     Ok(choice - 1)
 }
 
-fn handle_auth_list(json_mode: bool) -> Result<ExitCode, RuntimeError> {
-    let channels = auth::list_channels()?;
+fn handle_auth_list(args: AuthListArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
+    let (youtube_channels, bilibili_channels) = match args.platform {
+        None => (auth::list_channels()?, auth::list_bilibili_channels()?),
+        Some(Platform::YouTube) => (auth::list_channels()?, Vec::new()),
+        Some(Platform::Bilibili) => (auth::list_bilibili_channels()?, Vec::new()),
+    };
+
     if json_mode {
-        print_json(&AuthListOutput { channels }).map_err(RuntimeError::Internal)?;
+        let output = match args.platform {
+            None => AuthListOutput {
+                channels: youtube_channels,
+                bilibili_channels,
+            },
+            Some(Platform::YouTube) => AuthListOutput {
+                channels: youtube_channels,
+                bilibili_channels: Vec::new(),
+            },
+            Some(Platform::Bilibili) => AuthListOutput {
+                channels: youtube_channels,
+                bilibili_channels: Vec::new(),
+            },
+        };
+        print_json(&output).map_err(RuntimeError::Internal)?;
+    } else if args.platform == Some(Platform::Bilibili) {
+        print_auth_list_text(&[], &youtube_channels);
     } else {
-        print_auth_list_text(&channels);
+        print_auth_list_text(&youtube_channels, &bilibili_channels);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -549,6 +653,9 @@ fn generate_task_token() -> String {
 }
 
 fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
+    if args.platform == Platform::Bilibili {
+        return handle_bilibili_upload(args, json_mode);
+    }
     if args.platform != Platform::YouTube {
         return Err(RuntimeError::InvalidInput(
             "unsupported upload platform".to_string(),
@@ -628,6 +735,9 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
                 None,
             )
         }
+        UploadRoute::Upos => {
+            unreachable!("Bilibili uploads are dispatched in handle_bilibili_upload")
+        }
     };
 
     let persisted_audience = match route {
@@ -635,7 +745,7 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
             args.audience
                 .unwrap_or(crate::cli::Audience::NotMadeForKids),
         ),
-        UploadRoute::Api => None,
+        UploadRoute::Api | UploadRoute::Upos => None,
     };
 
     let payload = JobPayload {
@@ -653,6 +763,7 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
         task_token,
         ad_slots: args.ad_slots,
         content_owner,
+        bilibili: None,
         snapshots,
     };
     let payload_val = serde_json::to_value(&payload)
@@ -683,13 +794,209 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
         None
     } else {
         match route {
-            UploadRoute::Api => Some(ProgressCallback::Bytes(&mut bytes_printer)),
+            UploadRoute::Api | UploadRoute::Upos => {
+                Some(ProgressCallback::Bytes(&mut bytes_printer))
+            }
             UploadRoute::Studio => Some(ProgressCallback::Percent(&mut percent_printer)),
         }
     };
 
     let completed = running
         .execute(|rj| execute_upload_job(rj, api_client_cfg.as_ref(), progress_cb))
+        .map_err(|err| RuntimeError::PostPersist {
+            job_id: job_id.clone(),
+            message: err.to_string(),
+        })?;
+
+    let view = JobView::from_job(completed.clone(), None);
+    if json_mode {
+        print_json(&view).map_err(|msg| RuntimeError::PostPersist {
+            job_id,
+            message: msg,
+        })?;
+    } else {
+        print_job_text(&view);
+    }
+
+    if completed.status == JobStatus::Succeeded {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
+    if args.api {
+        return Err(RuntimeError::InvalidInput(
+            "--api is only supported for YouTube uploads".to_string(),
+        ));
+    }
+    let snapshots = UploadSourceSnapshots::from_upload_args(&args)?;
+    let title = resolve_title(args.title, &snapshots.video.canonical_path)
+        .map_err(RuntimeError::InvalidInput)?;
+    let description = args.description.unwrap_or_default();
+
+    let tid = args.tid.ok_or_else(|| {
+        RuntimeError::InvalidInput("Bilibili upload requires --tid <PARTITION_ID>".to_string())
+    })?;
+
+    let mut clean_tags = Vec::new();
+    for raw in &args.tags {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                clean_tags.push(trimmed.to_string());
+            }
+        }
+    }
+    if clean_tags.is_empty() {
+        return Err(RuntimeError::InvalidInput(
+            "Bilibili upload requires at least one non-empty --tag".to_string(),
+        ));
+    }
+
+    let copyright = match args.copyright.unwrap_or_default() {
+        BilibiliCopyrightArg::Original => BilibiliCopyright::Original,
+        BilibiliCopyrightArg::Reprint => BilibiliCopyright::Reprint {
+            source: args.source.clone().unwrap_or_default(),
+        },
+    };
+
+    let publish_at_unix = match &args.publish_at {
+        Some(raw) => {
+            let parsed = parse_publish_at(raw).map_err(RuntimeError::InvalidInput)?;
+            u64::try_from(parsed.epoch_secs).map_err(|_| {
+                RuntimeError::InvalidInput("--publish-at must be after Unix epoch".to_string())
+            })?
+        }
+        None => 0,
+    };
+    let publish_at_opt = args.publish_at.as_ref().map(|_| publish_at_unix);
+
+    let line = match args.line.as_deref() {
+        Some(raw) => raw
+            .parse::<UploadLine>()
+            .map_err(RuntimeError::InvalidInput)?,
+        None => UploadLine::Auto,
+    };
+    let submit_api = match args.submit_api.as_deref() {
+        Some(raw) => raw
+            .parse::<SubmitApi>()
+            .map_err(RuntimeError::InvalidInput)?,
+        None => SubmitApi::Web,
+    };
+    let extra_fields = match args.extra_fields.as_deref() {
+        Some(raw) => Some(serde_json::from_str(raw).map_err(|e| {
+            RuntimeError::InvalidInput(format!("invalid JSON for --extra-fields: {e}"))
+        })?),
+        None => None,
+    };
+
+    let channels = auth::list_bilibili_channels()?;
+    let channel = resolve_channel(args.channel.as_deref(), &channels)?;
+    let creds = auth::load_bilibili_credentials(&channel.id)?;
+
+    let bili_vis = match args.visibility {
+        CliVisibility::Private => BilibiliVisibility::Private,
+        CliVisibility::Unlisted => BilibiliVisibility::Unlisted,
+        CliVisibility::Public => BilibiliVisibility::Public,
+    };
+    let submit_preview = BilibiliSubmit {
+        video_path: snapshots.video.canonical_path.clone(),
+        thumbnail_path: snapshots
+            .thumbnail
+            .as_ref()
+            .map(|t| t.canonical_path.clone()),
+        title: title.clone(),
+        description: description.clone(),
+        visibility: bili_vis,
+        publish_at: publish_at_opt,
+        tid,
+        tid_v2: args.tid_v2,
+        tags: clean_tags.clone(),
+        copyright: copyright.clone(),
+        dynamic: args.dynamic.clone().unwrap_or_default(),
+        no_reprint: args.no_reprint,
+        dolby: args.dolby,
+        hires: args.hires,
+        charging_pay: args.charging_pay,
+        up_selection_reply: args.up_selection_reply,
+        up_close_reply: args.up_close_reply,
+        up_close_danmu: args.up_close_danmu,
+        extra_fields: extra_fields.clone(),
+        line,
+        limit: args.limit,
+        chunk_size: args.chunk_size,
+        submit_api,
+    };
+    validate_bilibili_submit(&submit_preview, &creds, crate::bilibili::auth::now_unix())
+        .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+
+    let payload = JobPayload {
+        platform: Platform::Bilibili,
+        route: UploadRoute::Upos,
+        channel_id: channel.id,
+        channel_name: channel.name,
+        title,
+        description,
+        category_id: None,
+        visibility: args.visibility,
+        audience: None,
+        publish_at: args.publish_at,
+        cdp_url: None,
+        task_token: None,
+        ad_slots: Vec::new(),
+        content_owner: None,
+        bilibili: Some(BilibiliJobPayload {
+            tid,
+            tid_v2: args.tid_v2,
+            tags: clean_tags,
+            copyright,
+            dynamic: args.dynamic.unwrap_or_default(),
+            no_reprint: args.no_reprint,
+            dolby: args.dolby,
+            hires: args.hires,
+            charging_pay: args.charging_pay,
+            up_selection_reply: args.up_selection_reply,
+            up_close_reply: args.up_close_reply,
+            up_close_danmu: args.up_close_danmu,
+            extra_fields,
+            line,
+            limit: args.limit,
+            chunk_size: args.chunk_size,
+            submit_api,
+            proxy: args.proxy,
+            publish_at_unix: publish_at_opt,
+        }),
+        snapshots,
+    };
+    let payload_val = serde_json::to_value(&payload)
+        .map_err(|e| RuntimeError::Internal(format!("failed to serialize job payload: {e}")))?;
+
+    if args.background {
+        let spawn_cfg = WorkerSpawnConfig::from_env()?;
+        let queue = Queue::open(queue_dir()?)?;
+        let job = queue.enqueue(payload_val)?;
+        return finalize_queued_job(&queue, job, None, &spawn_cfg, json_mode);
+    }
+
+    let queue = Queue::open(queue_dir()?)?;
+    let running = queue.start_foreground(payload_val)?;
+    let job_id = running.id().to_string();
+
+    let mut bytes_printer = |ack: u64, total: u64| {
+        if !json_mode {
+            eprintln!("Uploaded {ack}/{total} bytes");
+        }
+    };
+    let progress_cb = if json_mode {
+        None
+    } else {
+        Some(ProgressCallback::Bytes(&mut bytes_printer))
+    };
+
+    let completed = running
+        .execute(|rj| execute_upload_job(rj, None, progress_cb))
         .map_err(|err| RuntimeError::PostPersist {
             job_id: job_id.clone(),
             message: err.to_string(),

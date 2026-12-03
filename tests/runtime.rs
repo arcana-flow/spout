@@ -1671,3 +1671,196 @@ fn auth_worker_early_failures_emit_json_and_unrelated_env_does_not_break_command
         "bounds validation must fail before persisting any job"
     );
 }
+
+#[test]
+fn bilibili_cookie_login_upload_cover_failure_and_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let preupload_hits = Arc::new(AtomicUsize::new(0));
+    let cover_hits = Arc::new(AtomicUsize::new(0));
+    let pre_h = Arc::clone(&preupload_hits);
+    let cov_h = Arc::clone(&cover_hits);
+
+    let server = MockServer::start(Arc::new(move |req, base_url| {
+        if req.method == "GET" && req.target.starts_with("/x/space/myinfo") {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"code":0,"data":{"mid":88888,"name":"BiliUploader"}}"#,
+            );
+        }
+        if req.method == "GET" && req.target.starts_with("/preupload") {
+            pre_h.fetch_add(1, Ordering::SeqCst);
+            return MockReply::json(
+                200,
+                "OK",
+                format!(
+                    r#"{{"chunk_size":1024,"auth":"upos-auth","endpoint":"{base_url}/upos","biz_id":11,"upos_uri":"upos://ugc/bili_obj_1.mp4"}}"#
+                ),
+            );
+        }
+        if req.method == "POST" && req.target.contains("/upos/") && req.target.contains("?uploads")
+        {
+            return MockReply::json(200, "OK", r#"{"upload_id":"upos-uid-1"}"#);
+        }
+        if req.method == "PUT" && req.target.contains("/upos/") {
+            return MockReply::json(200, "OK", "");
+        }
+        if req.method == "POST" && req.target.contains("/upos/") && req.target.contains("uploadId=")
+        {
+            return MockReply::json(200, "OK", r#"{"OK":1}"#);
+        }
+        if req.method == "POST" && req.target.starts_with("/x/vu/web/cover/up") {
+            let n = cov_h.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return MockReply::json(500, "Internal Server Error", "cover temporary failure");
+            }
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"code":0,"data":{"url":"https://i0.hdslb.com/bili_cover.jpg"}}"#,
+            );
+        }
+        if req.method == "POST" && req.target.starts_with("/x/vu/web/add/v3") {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"code":0,"data":{"bvid":"BV1test12345","aid":45678}}"#,
+            );
+        }
+        MockReply::json(404, "Not Found", "{}")
+    }));
+
+    let env = TestEnv::new(&server.base_url);
+    let cookie_path = write_file(
+        env.home.path(),
+        "bili-cookies.json",
+        br#"{"SESSDATA":"sess-1","bili_jct":"csrf-1","DedeUserID":"88888"}"#,
+    );
+    let bili_env = [
+        ("SPOUT_BILIBILI_MEMBER_BASE_URL", server.base_url.as_str()),
+        ("SPOUT_BILIBILI_PASSPORT_BASE_URL", server.base_url.as_str()),
+        ("SPOUT_BILIBILI_API_BASE_URL", server.base_url.as_str()),
+        (
+            "SPOUT_BILIBILI_UPOS_BASE_URL",
+            &format!("{}/upos", server.base_url),
+        ),
+        ("SPOUT_BILIBILI_RETRY_BASE_DELAY_MS", "1"),
+    ];
+    let bili_env_owned: Vec<(&str, String)> = vec![
+        ("SPOUT_BILIBILI_MEMBER_BASE_URL", server.base_url.clone()),
+        ("SPOUT_BILIBILI_PASSPORT_BASE_URL", server.base_url.clone()),
+        ("SPOUT_BILIBILI_API_BASE_URL", server.base_url.clone()),
+        (
+            "SPOUT_BILIBILI_UPOS_BASE_URL",
+            format!("{}/upos", server.base_url),
+        ),
+        ("SPOUT_BILIBILI_RETRY_BASE_DELAY_MS", "1".to_string()),
+    ];
+    let bili_env_refs: Vec<(&str, &str)> = bili_env_owned
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let _ = bili_env;
+
+    let login_out = env.run_with_env(
+        &[
+            "auth",
+            "login",
+            "--platform",
+            "bilibili",
+            "--cookie-file",
+            cookie_path.to_str().unwrap(),
+            "--json",
+        ],
+        &bili_env_refs,
+    );
+    assert!(
+        login_out.status.success(),
+        "bilibili login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    let login_json = parse_single_json(&login_out.stdout);
+    assert_eq!(login_json["channel"]["id"], "88888");
+    assert_eq!(login_json["channel"]["name"], "BiliUploader");
+
+    let list_out = env.run(&["auth", "list", "--platform", "bilibili", "--json"]);
+    assert!(list_out.status.success());
+    assert_eq!(
+        parse_single_json(&list_out.stdout),
+        json!({"channels": [{"id": "88888", "name": "BiliUploader"}]})
+    );
+
+    let video = write_file(env.home.path(), "bili_clip.mp4", b"video-payload-bytes");
+    let thumb = write_file(env.home.path(), "bili_cover.jpg", b"cover-bytes");
+
+    // Unlisted visibility is rejected before persisting any job.
+    let bad_vis = env.run_with_env(
+        &[
+            "upload",
+            video.to_str().unwrap(),
+            "--platform",
+            "bilibili",
+            "--tid",
+            "17",
+            "--tag",
+            "rust",
+            "--visibility",
+            "unlisted",
+            "--json",
+        ],
+        &bili_env_refs,
+    );
+    assert!(!bad_vis.status.success());
+
+    // First upload fails on cover upload; VideoUploaded checkpoint must be preserved.
+    let first_out = env.run_with_env(
+        &[
+            "upload",
+            video.to_str().unwrap(),
+            "--platform",
+            "bilibili",
+            "--tid",
+            "17",
+            "--tag",
+            "rust,spout",
+            "--visibility",
+            "public",
+            "--line",
+            "bldsa",
+            "--thumbnail",
+            thumb.to_str().unwrap(),
+            "--json",
+        ],
+        &bili_env_refs,
+    );
+    assert!(!first_out.status.success());
+    let first_view = parse_single_json(&first_out.stdout);
+    let job_id = first_view["job_id"].as_str().unwrap().to_string();
+    assert_eq!(first_view["route"], "upos");
+    assert_eq!(first_view["job"]["status"], "failed");
+    assert_eq!(first_view["job"]["checkpoint"]["stage"], "video_uploaded");
+    assert_eq!(first_view["job"]["checkpoint"]["filename"], "bili_obj_1");
+
+    // Retry resumes from VideoUploaded (does not re-run preupload/UPOS), uploads cover, and submits!
+    let retry_out = env.run_with_env(&["jobs", "retry", &job_id, "--json"], &bili_env_refs);
+    assert!(
+        retry_out.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    let retry_json = parse_single_json(&retry_out.stdout);
+    let retry_id = retry_json["job_id"].as_str().unwrap().to_string();
+
+    let wait_out = env.run(&["jobs", "wait", &retry_id, "--json"]);
+    assert!(
+        wait_out.status.success(),
+        "wait failed: {}",
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+    let wait_json = parse_single_json(&wait_out.stdout);
+    assert_eq!(wait_json["job"]["status"], "succeeded");
+    assert_eq!(wait_json["video_id"], "BV1test12345");
+    assert_eq!(preupload_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(cover_hits.load(Ordering::SeqCst), 2);
+}

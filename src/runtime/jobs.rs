@@ -76,7 +76,7 @@ fn handle_jobs_status(args: JobStatusArgs, json_mode: bool) -> Result<ExitCode, 
     let route = view.route;
 
     let live_status = match route {
-        UploadRoute::Api => LiveStatusReport {
+        UploadRoute::Api | UploadRoute::Upos => LiveStatusReport {
             live_verified: false,
             cdp_url: None,
             tab_id: None,
@@ -92,8 +92,12 @@ fn handle_jobs_status(args: JobStatusArgs, json_mode: bool) -> Result<ExitCode, 
             scheduled_publish_at: None,
             checks_state: None,
             note: Some(
-                "API route job; live Studio browser query does not apply (showing persisted state)"
-                    .to_string(),
+                if route == UploadRoute::Upos {
+                    "Bilibili UPOS route job; live Studio browser query does not apply (showing persisted state)"
+                } else {
+                    "API route job; live Studio browser query does not apply (showing persisted state)"
+                }
+                .to_string(),
             ),
         },
         UploadRoute::Studio => {

@@ -49,6 +49,8 @@ const SCOPE_PARTNER: &str = "https://www.googleapis.com/auth/youtubepartner";
 const KEY_FILE_NAME: &str = "token.key";
 const DB_FILE_NAME: &str = "tokens.db";
 const CLIENT_FILE_NAME: &str = "youtube-client.json";
+const BILIBILI_PLATFORM: &str = "bilibili";
+const RATE_LIMIT_LOCK_STALE_SECS: u64 = 30 * 60;
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
 const DEFAULT_LOGIN_TIMEOUT_SECS: u64 = 300;
 const CALLBACK_CONN_TIMEOUT_SECS: u64 = 5;
@@ -366,6 +368,246 @@ fn platform_state_dir() -> Result<PathBuf, AuthError> {
         .join(".local")
         .join("share")
         .join("spout"))
+}
+
+/// Lists all locally authorized Bilibili accounts (`id = mid`, `name = uname`).
+pub fn list_bilibili_channels() -> Result<Vec<ChannelInfo>, AuthError> {
+    let dir = state_dir()?;
+    list_bilibili_channels_in(&dir)
+}
+
+pub fn list_bilibili_channels_in(dir: &Path) -> Result<Vec<ChannelInfo>, AuthError> {
+    let db_path = dir.join(DB_FILE_NAME);
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = open_db_readonly(&db_path)?;
+    let mut stmt = match conn.prepare(
+        "SELECT channel_id, channel_name FROM platform_channel_tokens
+         WHERE platform = ?1
+         ORDER BY channel_name ASC, channel_id ASC",
+    ) {
+        Ok(s) => s,
+        Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(AuthError::Database(err)),
+    };
+    let rows = stmt.query_map(params![BILIBILI_PLATFORM], |row| {
+        Ok(ChannelInfo {
+            id: row.get(0)?,
+            name: row.get(1)?,
+        })
+    })?;
+    let mut channels = Vec::new();
+    for row in rows {
+        channels.push(row?);
+    }
+    Ok(channels)
+}
+
+/// Encrypts and persists Bilibili account credentials in `tokens.db`.
+pub fn save_bilibili_credentials(
+    creds: &crate::bilibili::BilibiliCredentials,
+) -> Result<(), AuthError> {
+    let dir = state_dir()?;
+    save_bilibili_credentials_in(&dir, creds)
+}
+
+pub fn save_bilibili_credentials_in(
+    dir: &Path,
+    creds: &crate::bilibili::BilibiliCredentials,
+) -> Result<(), AuthError> {
+    let mid = creds.mid.trim();
+    if mid.is_empty() {
+        return Err(AuthError::Api(
+            "Bilibili credentials missing mid".to_string(),
+        ));
+    }
+    let _lock = acquire_channel_lock(dir, &format!("{BILIBILI_PLATFORM}:{mid}"))?;
+    let key = load_or_create_key(dir)?;
+    let db_path = dir.join(DB_FILE_NAME);
+    let mut conn = open_db_rw(&db_path)?;
+    let display_name = if creds.uname.trim().is_empty() {
+        mid
+    } else {
+        creds.uname.as_str()
+    };
+    save_platform_payload(
+        &mut conn,
+        &key,
+        BILIBILI_PLATFORM,
+        mid,
+        display_name,
+        creds,
+        now_unix(),
+    )
+}
+
+/// Loads decrypted Bilibili credentials for `channel_id` (`mid`) without network calls.
+pub fn load_bilibili_credentials(
+    channel_id: &str,
+) -> Result<crate::bilibili::BilibiliCredentials, AuthError> {
+    let dir = state_dir()?;
+    load_bilibili_credentials_in(&dir, channel_id)
+}
+
+pub fn load_bilibili_credentials_in(
+    dir: &Path,
+    channel_id: &str,
+) -> Result<crate::bilibili::BilibiliCredentials, AuthError> {
+    let db_path = dir.join(DB_FILE_NAME);
+    if !db_path.exists() {
+        return Err(AuthError::ChannelNotFound(channel_id.to_string()));
+    }
+    let key = load_key(dir)?;
+    let conn = open_db_readonly(&db_path)?;
+    read_platform_payload(&conn, &key, BILIBILI_PLATFORM, channel_id)
+}
+
+/// Loads Bilibili credentials and validates/renews `access_token` + cookies if supported.
+pub fn load_and_refresh_bilibili_credentials(
+    channel_id: &str,
+    client: &crate::bilibili::BilibiliClient,
+) -> Result<crate::bilibili::BilibiliCredentials, AuthError> {
+    let dir = state_dir()?;
+    load_and_refresh_bilibili_credentials_in(&dir, channel_id, client)
+}
+
+pub fn load_and_refresh_bilibili_credentials_in(
+    dir: &Path,
+    channel_id: &str,
+    client: &crate::bilibili::BilibiliClient,
+) -> Result<crate::bilibili::BilibiliCredentials, AuthError> {
+    let creds = load_bilibili_credentials_in(dir, channel_id)?;
+    let has_refresh_pair = creds.access_token.as_deref().is_some_and(|s| !s.is_empty())
+        && creds
+            .refresh_token
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+    if !has_refresh_pair {
+        return Ok(creds);
+    }
+
+    let needs_refresh = client
+        .validate_tokens(&creds)
+        .map_err(|e| AuthError::Api(e.to_string()))?;
+    if !needs_refresh {
+        return Ok(creds);
+    }
+
+    let _lock = acquire_channel_lock(dir, &format!("{BILIBILI_PLATFORM}:{channel_id}"))?;
+    let latest = load_bilibili_credentials_in(dir, channel_id)?;
+    let still_needs = client
+        .validate_tokens(&latest)
+        .map_err(|e| AuthError::Api(e.to_string()))?;
+    if !still_needs {
+        return Ok(latest);
+    }
+
+    let renewed = client
+        .renew_tokens(&latest)
+        .map_err(|e| AuthError::Api(e.to_string()))?;
+    let key = load_or_create_key(dir)?;
+    let mut conn = open_db_rw(&dir.join(DB_FILE_NAME))?;
+    let display_name = if renewed.uname.trim().is_empty() {
+        renewed.mid.as_str()
+    } else {
+        renewed.uname.as_str()
+    };
+    save_platform_payload(
+        &mut conn,
+        &key,
+        BILIBILI_PLATFORM,
+        channel_id,
+        display_name,
+        &renewed,
+        now_unix(),
+    )?;
+    Ok(renewed)
+}
+
+/// Cross-process per-`mid` lock file guarding against concurrent `code: 601` rate-limit retries.
+pub struct BilibiliRateLimitLock {
+    lock_path: PathBuf,
+    acquired: bool,
+}
+
+impl BilibiliRateLimitLock {
+    pub fn for_mid(mid: &str) -> Result<Self, AuthError> {
+        let dir = state_dir()?;
+        Self::new_in(&dir, mid)
+    }
+
+    pub fn new_in(state_dir: &Path, mid: &str) -> Result<Self, AuthError> {
+        ensure_state_dir(state_dir)?;
+        let locks_dir = state_dir.join("locks");
+        fs::create_dir_all(&locks_dir)?;
+        let safe_mid: String = mid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Ok(Self {
+            lock_path: locks_dir.join(format!("bili-ratelimit-{safe_mid}.lock")),
+            acquired: false,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.lock_path.exists() && !self.is_stale()
+    }
+
+    pub fn try_acquire(&mut self) -> Result<bool, AuthError> {
+        if self.lock_path.exists() {
+            if self.is_stale() {
+                let _ = fs::remove_file(&self.lock_path);
+            } else {
+                return Ok(false);
+            }
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.lock_path)
+        {
+            Ok(_) => {
+                self.acquired = true;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(AuthError::Io(e)),
+        }
+    }
+
+    pub fn release(&mut self) -> Result<(), AuthError> {
+        if self.acquired && self.lock_path.exists() {
+            fs::remove_file(&self.lock_path)?;
+            self.acquired = false;
+        }
+        Ok(())
+    }
+
+    fn is_stale(&self) -> bool {
+        fs::metadata(&self.lock_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|elapsed| elapsed > Duration::from_secs(RATE_LIMIT_LOCK_STALE_SECS))
+    }
+}
+
+impl Drop for BilibiliRateLimitLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 /// Lists all locally authorized YouTube channels.
@@ -1942,9 +2184,67 @@ fn open_db_rw(db_path: &Path) -> Result<Connection, AuthError> {
             channel_name TEXT NOT NULL,
             encrypted_payload BLOB NOT NULL,
             updated_at INTEGER NOT NULL
+        );
+         CREATE TABLE IF NOT EXISTS platform_channel_tokens (
+            platform TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            channel_name TEXT NOT NULL,
+            encrypted_payload BLOB NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (platform, channel_id)
         );",
     )?;
     Ok(conn)
+}
+
+fn save_platform_payload<T: Serialize>(
+    conn: &mut Connection,
+    key: &[u8; KEY_LEN],
+    platform: &str,
+    channel_id: &str,
+    channel_name: &str,
+    payload_value: &T,
+    now: u64,
+) -> Result<(), AuthError> {
+    let aad = format!("{platform}:{channel_id}");
+    let encrypted = encrypt_serializable(key, &aad, payload_value)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO platform_channel_tokens (platform, channel_id, channel_name, encrypted_payload, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(platform, channel_id) DO UPDATE SET
+            channel_name = excluded.channel_name,
+            encrypted_payload = excluded.encrypted_payload,
+            updated_at = excluded.updated_at",
+        params![platform, channel_id, channel_name, encrypted, now as i64],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn read_platform_payload<T: for<'de> Deserialize<'de>>(
+    conn: &Connection,
+    key: &[u8; KEY_LEN],
+    platform: &str,
+    channel_id: &str,
+) -> Result<T, AuthError> {
+    let row: Option<Vec<u8>> = match conn
+        .query_row(
+            "SELECT encrypted_payload FROM platform_channel_tokens WHERE platform = ?1 AND channel_id = ?2",
+            params![platform, channel_id],
+            |r| r.get(0),
+        )
+        .optional()
+    {
+        Ok(r) => r,
+        Err(err) if is_no_such_table(&err) => {
+            return Err(AuthError::ChannelNotFound(channel_id.to_string()));
+        }
+        Err(err) => return Err(AuthError::Database(err)),
+    };
+    let encrypted = row.ok_or_else(|| AuthError::ChannelNotFound(channel_id.to_string()))?;
+    let aad = format!("{platform}:{channel_id}");
+    decrypt_serializable(key, &aad, &encrypted)
 }
 
 fn save_channel_token(
@@ -1975,8 +2275,16 @@ fn encrypt_token(
     channel_id: &str,
     token: &StoredToken,
 ) -> Result<Vec<u8>, AuthError> {
+    encrypt_serializable(key_bytes, channel_id, token)
+}
+
+fn encrypt_serializable<T: Serialize>(
+    key_bytes: &[u8; KEY_LEN],
+    aad: &str,
+    value: &T,
+) -> Result<Vec<u8>, AuthError> {
     let mut plaintext = Zeroizing::new(
-        serde_json::to_vec(token)
+        serde_json::to_vec(value)
             .map_err(|e| AuthError::Crypto(format!("serialize token: {e}")))?,
     );
 
@@ -1990,7 +2298,7 @@ fn encrypt_token(
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
-    key.seal_in_place_append_tag(nonce, Aad::from(channel_id.as_bytes()), &mut *plaintext)
+    key.seal_in_place_append_tag(nonce, Aad::from(aad.as_bytes()), &mut *plaintext)
         .map_err(|_| AuthError::Crypto("encryption failed".to_string()))?;
 
     let mut payload = Vec::with_capacity(NONCE_LEN + plaintext.len());
@@ -2004,6 +2312,14 @@ fn decrypt_token(
     channel_id: &str,
     payload: &[u8],
 ) -> Result<StoredToken, AuthError> {
+    decrypt_serializable(key_bytes, channel_id, payload)
+}
+
+fn decrypt_serializable<T: for<'de> Deserialize<'de>>(
+    key_bytes: &[u8; KEY_LEN],
+    aad: &str,
+    payload: &[u8],
+) -> Result<T, AuthError> {
     if payload.len() < NONCE_LEN + AES_256_GCM.tag_len() {
         return Err(AuthError::Crypto("encrypted payload too short".to_string()));
     }
@@ -2018,7 +2334,7 @@ fn decrypt_token(
 
     let mut buf = Zeroizing::new(ciphertext.to_vec());
     let plaintext = key
-        .open_in_place(nonce, Aad::from(channel_id.as_bytes()), &mut buf)
+        .open_in_place(nonce, Aad::from(aad.as_bytes()), &mut buf)
         .map_err(|_| AuthError::Crypto("decryption failed".to_string()))?;
     serde_json::from_slice(plaintext)
         .map_err(|e| AuthError::Crypto(format!("deserialize token: {e}")))
@@ -2598,8 +2914,8 @@ mod tests {
         };
         #[cfg(windows)]
         let cmd = {
-            let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            let mut c = Command::new("python");
+            c.args(["-c", "import time; time.sleep(10)"]);
             c
         };
         let start = Instant::now();
@@ -2607,7 +2923,8 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(
             err.to_string()
-                .contains("timed out waiting for worker readiness")
+                .contains("timed out waiting for worker readiness"),
+            "{err}"
         );
     }
 
@@ -2779,5 +3096,106 @@ mod tests {
         };
         let url = spawn_detached_and_wait_ready(cmd, Duration::from_secs(3)).unwrap();
         println!("READY_URL={url}");
+    }
+
+    #[test]
+    fn bilibili_credentials_encrypt_list_and_refresh() {
+        use crate::bilibili::{BiliCookie, BilibiliClient, BilibiliCredentials};
+
+        let dir = env::temp_dir().join(format!("spout-bili-auth-{}", random_urlsafe(8).unwrap()));
+        let creds = BilibiliCredentials {
+            mid: "777888".into(),
+            uname: "BiliTester".into(),
+            cookies: vec![
+                BiliCookie {
+                    name: "SESSDATA".into(),
+                    value: "old-sess".into(),
+                    domain: None,
+                    expires: None,
+                },
+                BiliCookie {
+                    name: "bili_jct".into(),
+                    value: "old-csrf".into(),
+                    domain: None,
+                    expires: None,
+                },
+            ],
+            access_token: Some("old-acc".into()),
+            refresh_token: Some("old-ref".into()),
+            platform: Some("BiliTV".into()),
+            expires_at: Some(9999999999),
+        };
+        save_bilibili_credentials_in(&dir, &creds).unwrap();
+        assert_eq!(
+            list_bilibili_channels_in(&dir).unwrap(),
+            vec![ChannelInfo {
+                id: "777888".into(),
+                name: "BiliTester".into()
+            }]
+        );
+        // YouTube channel list remains completely isolated
+        assert!(list_channels_in(&dir).unwrap().is_empty());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let replies = [
+                r#"{"code":0,"data":{"refresh":true}}"#,
+                r#"{"code":0,"data":{"refresh":true}}"#,
+                r#"{
+                    "code":0,
+                    "data":{
+                        "token_info":{"mid":777888,"access_token":"new-acc","refresh_token":"new-ref","expires_in":7200},
+                        "cookie_info":{"cookies":[{"name":"SESSDATA","value":"new-sess"},{"name":"bili_jct","value":"new-csrf"}]}
+                    }
+                }"#,
+            ];
+            for body in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let client = BilibiliClient::with_base_urls(None, &base_url, &base_url, &base_url).unwrap();
+        let refreshed = load_and_refresh_bilibili_credentials_in(&dir, "777888", &client).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(refreshed.access_token.as_deref(), Some("new-acc"));
+        assert_eq!(refreshed.csrf().unwrap(), "new-csrf");
+        let reloaded = load_bilibili_credentials_in(&dir, "777888").unwrap();
+        assert_eq!(reloaded.access_token.as_deref(), Some("new-acc"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bilibili_rate_limit_lock_enforces_mutual_exclusion_and_cleans_up() {
+        let dir = env::temp_dir().join(format!("spout-bili-lock-{}", random_urlsafe(8).unwrap()));
+        let mut lock1 = BilibiliRateLimitLock::new_in(&dir, "12345").unwrap();
+        assert!(!lock1.is_locked());
+        assert!(lock1.try_acquire().unwrap());
+        assert!(lock1.is_locked());
+
+        let mut lock2 = BilibiliRateLimitLock::new_in(&dir, "12345").unwrap();
+        assert!(lock2.is_locked());
+        assert!(!lock2.try_acquire().unwrap());
+
+        lock1.release().unwrap();
+        assert!(!lock2.is_locked());
+        assert!(lock2.try_acquire().unwrap());
+        drop(lock2);
+        assert!(
+            !BilibiliRateLimitLock::new_in(&dir, "12345")
+                .unwrap()
+                .is_locked()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
