@@ -223,6 +223,11 @@ impl execution::JobStore for FailingSaveStore {
         Ok(false)
     }
 
+    fn confirm_not_created(&self) -> crate::queue::Result<()> {
+        *self.saved_creation.borrow_mut() = CreationState::None;
+        Ok(())
+    }
+
     fn save(
         &self,
         checkpoint: Option<Value>,

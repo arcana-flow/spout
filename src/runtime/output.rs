@@ -63,6 +63,10 @@ pub struct JobView {
     pub route: UploadRoute,
     pub video_id: Option<String>,
     pub studio_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_url: Option<String>,
     pub blocked: bool,
     pub next_stage: Option<Stage>,
     pub ads_skipped: Option<bool>,
@@ -192,11 +196,14 @@ impl JobView {
             None
         };
 
+        let draft_field = |key| job.result.as_ref()?.get(key)?.as_str().map(str::to_owned);
         Self {
             job_id: job.id.clone(),
             route,
             video_id,
             studio_url,
+            draft_id: draft_field("draft_id"),
+            draft_url: draft_field("draft_url"),
             blocked,
             next_stage,
             ads_skipped: result_ads_skipped.or(cp_ads_skipped),
@@ -292,6 +299,9 @@ pub fn print_job_text(view: &JobView) {
     }
     if let Some(ref url) = view.studio_url {
         println!("Studio URL: {url}");
+    }
+    if let Some(ref url) = view.draft_url {
+        println!("Bilibili draft: {url}");
     }
     if let Some(ref sched) = view.scheduled_publish_at {
         println!("Scheduled publish at: {sched}");

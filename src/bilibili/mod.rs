@@ -1,7 +1,10 @@
 //! Blocking Bilibili UPOS upload and archive submission client.
 
 pub mod auth;
-mod chapters;
+pub(crate) mod chapters;
+mod charging;
+mod draft;
+pub use charging::{BilibiliCharging, BilibiliChargingTier, BilibiliPreview};
 pub mod line;
 pub mod submit;
 pub mod upos;
@@ -87,6 +90,11 @@ pub enum BilibiliOutcome {
     Failed {
         checkpoint: BilibiliCheckpoint,
         error: String,
+    },
+    DraftSaved {
+        draft_id: String,
+        draft_url: String,
+        submission_error: Option<String>,
     },
     Cancelled {
         checkpoint: BilibiliCheckpoint,
@@ -222,6 +230,16 @@ impl BilibiliClient {
         auth::renew_tokens(&self.http, &self.passport_base_url, creds)
     }
 
+    /// Lists the monthly charging tiers available to the authorized account.
+    pub fn charging_tiers(&self, creds: &BilibiliCredentials) -> Result<Vec<BilibiliChargingTier>> {
+        Ok(
+            charging::fetch_policy(&self.http, &self.member_base_url, creds)?
+                .tiers()
+                .cloned()
+                .collect(),
+        )
+    }
+
     /// Executes the full Bilibili upload & submission state machine starting from `initial`.
     pub fn upload(
         &self,
@@ -231,6 +249,17 @@ impl BilibiliClient {
         hooks: &mut dyn BilibiliHooks,
     ) -> BilibiliOutcome {
         if let Err(err) = submit::validate_submit(submit_req, creds, auth::now_unix()) {
+            return BilibiliOutcome::Failed {
+                checkpoint: initial,
+                error: err.to_string(),
+            };
+        }
+
+        if let Some(charging) = &submit_req.charging
+            && !matches!(initial, BilibiliCheckpoint::Unconfirmed { .. })
+            && let Err(err) = charging::fetch_policy(&self.http, &self.member_base_url, creds)
+                .and_then(|policy| policy.validate(charging))
+        {
             return BilibiliOutcome::Failed {
                 checkpoint: initial,
                 error: err.to_string(),
@@ -446,37 +475,72 @@ impl BilibiliClient {
             };
         }
 
-        match submit::submit_archive(
+        let submission_error = if submit_req.save_as_draft {
+            None
+        } else {
+            match submit::submit_archive(
+                &self.http,
+                &self.member_base_url,
+                creds,
+                submit_req,
+                &filename,
+                cover_url.as_deref(),
+            ) {
+                submit::SubmitResponse::Accepted { bvid, aid } => {
+                    return BilibiliOutcome::Complete {
+                        studio_url: "https://member.bilibili.com/platform/upload-manager/article"
+                            .into(),
+                        bvid,
+                        aid,
+                    };
+                }
+                submit::SubmitResponse::Rejected { code, message } => Some(format!(
+                    "Bilibili rejected submission (code {code}): {message}"
+                )),
+                submit::SubmitResponse::Unconfirmed { error } => {
+                    return BilibiliOutcome::Failed {
+                        checkpoint: unconfirmed_cp,
+                        error: format!("Bilibili submission outcome unconfirmed: {error}"),
+                    };
+                }
+            }
+        };
+
+        let draft_error = |error: String| match &submission_error {
+            Some(submission) => format!("{submission}. Draft save failed: {error}"),
+            None => format!("Bilibili draft save failed: {error}"),
+        };
+        match draft::save(
             &self.http,
             &self.member_base_url,
             creds,
             submit_req,
             &filename,
+            cid,
             cover_url.as_deref(),
         ) {
-            submit::SubmitResponse::Accepted { bvid, aid } => BilibiliOutcome::Complete {
-                studio_url: "https://member.bilibili.com/platform/upload-manager/article"
-                    .to_string(),
-                bvid,
-                aid,
+            draft::DraftResponse::Saved { id } => BilibiliOutcome::DraftSaved {
+                draft_url: format!(
+                    "https://member.bilibili.com/platform/upload/video/frame?type=draft&draftId={id}"
+                ),
+                draft_id: id,
+                submission_error,
             },
-            submit::SubmitResponse::Rejected { code, message } => {
-                // Explicit API rejection guarantees no archive was created; revert to VideoUploaded
-                // so the caller can fix metadata and retry without re-uploading the video.
-                let reverted = BilibiliCheckpoint::VideoUploaded {
+            draft::DraftResponse::Rejected { error } => {
+                let checkpoint = BilibiliCheckpoint::VideoUploaded {
                     filename,
                     cid,
                     cover_url,
                 };
-                let _ = hooks.checkpoint(&reverted);
+                let _ = hooks.checkpoint(&checkpoint);
                 BilibiliOutcome::Failed {
-                    checkpoint: reverted,
-                    error: format!("Bilibili rejected submission (code {code}): {message}"),
+                    checkpoint,
+                    error: draft_error(error),
                 }
             }
-            submit::SubmitResponse::Unconfirmed { error } => BilibiliOutcome::Failed {
+            draft::DraftResponse::Unconfirmed { error } => BilibiliOutcome::Failed {
                 checkpoint: unconfirmed_cp,
-                error: format!("Bilibili submission outcome unconfirmed: {error}"),
+                error: draft_error(format!("draft outcome unconfirmed: {error}")),
             },
         }
     }
@@ -564,7 +628,8 @@ mod tests {
             no_reprint: false,
             dolby: false,
             hires: false,
-            charging_pay: false,
+            charging: None,
+            save_as_draft: false,
             up_selection_reply: false,
             up_close_reply: false,
             up_close_danmu: false,

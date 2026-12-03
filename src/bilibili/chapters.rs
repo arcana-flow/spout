@@ -133,7 +133,7 @@ fn parse_timeline_entries(text: &str) -> Result<Vec<(u64, &str)>> {
     Ok(entries)
 }
 
-fn parse_timestamp(time: &str) -> Option<u64> {
+pub(crate) fn parse_timestamp(time: &str) -> Option<u64> {
     let (prefix, seconds) = time.rsplit_once(':')?;
     let parse = |part: &str| {
         if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {

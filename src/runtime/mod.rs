@@ -13,13 +13,14 @@ use serde::Serialize;
 
 use crate::auth::{self, AuthError, ChannelInfo, LoginOptions, WorkerReadyPayload};
 use crate::bilibili::{
-    BilibiliCredentials, BilibiliSubmit, Copyright as BilibiliCopyright, SubmitApi, UploadLine,
-    Visibility as BilibiliVisibility, submit::validate_submit as validate_bilibili_submit,
+    BilibiliCharging, BilibiliCredentials, BilibiliPreview, BilibiliSubmit,
+    Copyright as BilibiliCopyright, SubmitApi, UploadLine, Visibility as BilibiliVisibility,
+    submit::validate_submit as validate_bilibili_submit,
 };
 use crate::cli::{
-    AuthCommand, AuthListArgs, AuthLoginArgs, AuthWorkerArgs, BilibiliCopyrightArg, Cli, Command,
-    Platform, SourceFileError, UploadArgs, UploadRoute, UploadSourceSnapshots,
-    Visibility as CliVisibility,
+    AuthCommand, AuthListArgs, AuthLoginArgs, AuthWorkerArgs, BilibiliCommand,
+    BilibiliCopyrightArg, Cli, Command, Platform, SourceFileError, UploadArgs, UploadRoute,
+    UploadSourceSnapshots, Visibility as CliVisibility,
 };
 use crate::queue::{EnsureWorkerResult, Job, JobStatus, Queue, QueueError};
 use crate::studio::cdp::resolve_cdp_endpoint;
@@ -262,6 +263,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, RuntimeError> {
             AuthCommand::Login(args) => handle_auth_login(args, json_mode),
             AuthCommand::List(args) => handle_auth_list(args, json_mode),
         },
+        Command::Bilibili {
+            command: BilibiliCommand::ChargingTiers { channel },
+        } => handle_bilibili_charging_tiers(channel.as_deref(), json_mode),
         Command::AuthWorker(args) => handle_auth_worker(args),
         Command::Upload(args) => handle_upload(*args, json_mode),
         Command::Jobs(jobs_args) => jobs::handle(jobs_args.command, json_mode),
@@ -656,6 +660,11 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
     if args.platform == Platform::Bilibili {
         return handle_bilibili_upload(args, json_mode);
     }
+    if args.draft || args.charging_tier.is_some() || args.preview_end.is_some() {
+        return Err(RuntimeError::InvalidInput(
+            "--draft, --charging-tier and --preview-end require --platform bilibili".into(),
+        ));
+    }
     if args.chapters_file.is_some() {
         return Err(RuntimeError::InvalidInput(
             "--chapters-file requires --platform bilibili".into(),
@@ -830,16 +839,29 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
     }
 }
 
-fn load_bilibili_chapters(
-    path: &std::path::Path,
-    video: &std::path::Path,
-) -> Result<crate::bilibili::BilibiliChapters, RuntimeError> {
-    let timeline = std::fs::read_to_string(path).map_err(|err| {
-        RuntimeError::InvalidInput(format!(
-            "could not read chapter timeline {}: {err}",
-            path.display()
-        ))
-    })?;
+fn handle_bilibili_charging_tiers(
+    channel: Option<&str>,
+    json_mode: bool,
+) -> Result<ExitCode, RuntimeError> {
+    let channel = resolve_channel(channel, &auth::list_bilibili_channels()?)?;
+    let client = build_bilibili_client_from_env(None).map_err(RuntimeError::Internal)?;
+    let creds = auth::load_and_refresh_bilibili_credentials(&channel.id, &client)?;
+    let tiers = client
+        .charging_tiers(&creds)
+        .map_err(|err| RuntimeError::Internal(err.to_string()))?;
+    if json_mode {
+        print_json(&tiers).map_err(RuntimeError::Internal)?;
+    } else if tiers.is_empty() {
+        println!("No available Bilibili monthly charging tiers.");
+    } else {
+        for tier in tiers {
+            println!("{}\t{}\t{}", tier.id, tier.label, tier.title);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn probe_bilibili_video_duration(video: &std::path::Path) -> Result<u64, RuntimeError> {
     let probe = ProcessCommand::new("ffprobe")
         .args([
             "-v",
@@ -853,7 +875,9 @@ fn load_bilibili_chapters(
         .arg(video)
         .output()
         .map_err(|err| {
-            RuntimeError::InvalidInput(format!("--chapters-file requires ffprobe: {err}"))
+            RuntimeError::InvalidInput(format!(
+                "Bilibili chapters and preview require ffprobe: {err}"
+            ))
         })?;
     let duration = String::from_utf8_lossy(&probe.stdout)
         .trim()
@@ -867,8 +891,7 @@ fn load_bilibili_chapters(
                 String::from_utf8_lossy(&probe.stderr).trim()
             ))
         })?;
-    crate::bilibili::parse_chapter_timeline(&timeline, duration.floor() as u64)
-        .map_err(|err| RuntimeError::InvalidInput(err.to_string()))
+    Ok(duration.floor() as u64)
 }
 
 fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
@@ -931,20 +954,50 @@ fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode,
             .map_err(RuntimeError::InvalidInput)?,
         None => SubmitApi::Web,
     };
+    if submit_api != SubmitApi::Web
+        && (args.chapters_file.is_some() || args.charging_tier.is_some() || args.draft)
+    {
+        return Err(RuntimeError::InvalidInput(
+            "Bilibili chapters, charging and draft mode require --submit-api web".into(),
+        ));
+    }
+    let duration = if args.chapters_file.is_some() || args.preview_end.is_some() {
+        probe_bilibili_video_duration(&snapshots.video.canonical_path)?
+    } else {
+        0
+    };
     let chapters = match &args.chapters_file {
         Some(path) => {
-            if submit_api != SubmitApi::Web {
-                return Err(RuntimeError::InvalidInput(
-                    "--chapters-file requires --submit-api web".into(),
-                ));
-            }
-            Some(load_bilibili_chapters(
-                path,
-                &snapshots.video.canonical_path,
-            )?)
+            let timeline = std::fs::read_to_string(path).map_err(|err| {
+                RuntimeError::InvalidInput(format!(
+                    "could not read chapter timeline {}: {err}",
+                    path.display()
+                ))
+            })?;
+            Some(
+                crate::bilibili::parse_chapter_timeline(&timeline, duration)
+                    .map_err(|err| RuntimeError::InvalidInput(err.to_string()))?,
+            )
         }
         None => None,
     };
+    let preview = args
+        .preview_end
+        .as_deref()
+        .map(|end| {
+            crate::bilibili::chapters::parse_timestamp(end)
+                .map(|end_secs| BilibiliPreview {
+                    end_secs,
+                    video_duration_secs: duration,
+                })
+                .ok_or_else(|| {
+                    RuntimeError::InvalidInput("--preview-end requires MM:SS or HH:MM:SS".into())
+                })
+        })
+        .transpose()?;
+    let charging = args
+        .charging_tier
+        .map(|tier_id| BilibiliCharging { tier_id, preview });
     let extra_fields = match args.extra_fields.as_deref() {
         Some(raw) => Some(serde_json::from_str(raw).map_err(|e| {
             RuntimeError::InvalidInput(format!("invalid JSON for --extra-fields: {e}"))
@@ -979,7 +1032,8 @@ fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode,
         no_reprint: args.no_reprint,
         dolby: args.dolby,
         hires: args.hires,
-        charging_pay: args.charging_pay,
+        charging: charging.clone(),
+        save_as_draft: args.draft,
         up_selection_reply: args.up_selection_reply,
         up_close_reply: args.up_close_reply,
         up_close_danmu: args.up_close_danmu,
@@ -1017,7 +1071,8 @@ fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode,
             no_reprint: args.no_reprint,
             dolby: args.dolby,
             hires: args.hires,
-            charging_pay: args.charging_pay,
+            charging,
+            save_as_draft: args.draft,
             up_selection_reply: args.up_selection_reply,
             up_close_reply: args.up_close_reply,
             up_close_danmu: args.up_close_danmu,

@@ -108,7 +108,8 @@ pub struct BilibiliSubmit {
     pub no_reprint: bool,
     pub dolby: bool,
     pub hires: bool,
-    pub charging_pay: bool,
+    pub charging: Option<super::BilibiliCharging>,
+    pub save_as_draft: bool,
     pub up_selection_reply: bool,
     pub up_close_reply: bool,
     pub up_close_danmu: bool,
@@ -134,6 +135,19 @@ pub fn validate_submit(
     creds: &BilibiliCredentials,
     now_secs: u64,
 ) -> Result<()> {
+    if submit.submit_api != SubmitApi::Web && (submit.charging.is_some() || submit.save_as_draft) {
+        return Err(BilibiliError::Validation(
+            "Bilibili charging and draft mode require the Web submission API".into(),
+        ));
+    }
+    if let Some(charging) = &submit.charging {
+        charging.validate()?;
+        if submit.visibility != Visibility::Public || submit.copyright != Copyright::Original {
+            return Err(BilibiliError::Validation(
+                "Bilibili charging requires a public original submission".into(),
+            ));
+        }
+    }
     if let Some(chapters) = &submit.chapters {
         if submit.submit_api != SubmitApi::Web {
             return Err(BilibiliError::Validation(
@@ -192,7 +206,11 @@ pub fn validate_submit(
     if let Some(extra) = &submit.extra_fields {
         let payload = archive_fields(submit, "", None);
         for key in extra.keys() {
-            if key == "tid_v2" || payload.get(key).is_some() {
+            if matches!(
+                key.as_str(),
+                "tid_v2" | "upower_level_id" | "upower_mode" | "preview" | "csrf" | "id"
+            ) || payload.get(key).is_some()
+            {
                 return Err(BilibiliError::Validation(format!(
                     "Bilibili extra field '{key}' conflicts with an archive field"
                 )));
@@ -340,12 +358,22 @@ fn archive_fields(submit: &BilibiliSubmit, video_filename: &str, cover_url: Opti
         "lossless_music": u8::from(submit.hires),
         "no_reprint": u8::from(submit.no_reprint),
         "is_only_self": is_only_self,
-        "charging_pay": u8::from(submit.charging_pay),
+        "charging_pay": u8::from(submit.charging.is_some()),
         "up_selection_reply": submit.up_selection_reply,
         "up_close_reply": submit.up_close_reply,
         "up_close_danmu": submit.up_close_danmu,
     });
 
+    if let Some(charging) = &submit.charging {
+        payload["upower_level_id"] = json!(charging.tier_id);
+        payload["upower_mode"] = json!(0);
+        payload["preview"] = match charging.preview {
+            Some(preview) => {
+                json!({"need_preview": 1, "start_time": 0, "end_time": preview.end_secs})
+            }
+            None => json!({"need_preview": 0, "start_time": 0, "end_time": 0}),
+        };
+    }
     if let Some(tid_v2) = submit.tid_v2 {
         payload["tid_v2"] = json!(tid_v2);
     }
@@ -400,7 +428,7 @@ fn send_web_submit(
         .send()
         .map_err(|e| e.to_string())?;
 
-    resp.json::<Value>().map_err(|e| e.to_string())
+    read_submit_response(resp)
 }
 
 fn send_app_submit(
@@ -443,7 +471,7 @@ fn send_app_submit(
         .send()
         .map_err(|e| e.to_string())?;
 
-    resp.json::<Value>().map_err(|e| e.to_string())
+    read_submit_response(resp)
 }
 
 fn send_bcut_submit(
@@ -484,7 +512,13 @@ fn send_bcut_submit(
         .send()
         .map_err(|e| e.to_string())?;
 
-    resp.json::<Value>().map_err(|e| e.to_string())
+    read_submit_response(resp)
+}
+
+fn read_submit_response(resp: reqwest::blocking::Response) -> std::result::Result<Value, String> {
+    resp.error_for_status()
+        .and_then(reqwest::blocking::Response::json::<Value>)
+        .map_err(|err| err.without_url().to_string())
 }
 
 fn parse_submit_response(val: &Value) -> SubmitResponse {
@@ -564,7 +598,8 @@ mod tests {
             no_reprint: false,
             dolby: false,
             hires: false,
-            charging_pay: false,
+            charging: None,
+            save_as_draft: false,
             up_selection_reply: false,
             up_close_reply: false,
             up_close_danmu: false,
@@ -636,6 +671,27 @@ mod tests {
         assert_eq!(
             build_archive_payload(&submit, "video", None)["custom"],
             true
+        );
+    }
+
+    #[test]
+    fn charging_payload_keeps_tier_id_exact_and_serializes_preview_in_seconds() {
+        let mut submit = sample_submit();
+        submit.visibility = Visibility::Public;
+        submit.charging = Some(crate::bilibili::BilibiliCharging {
+            tier_id: "1456895664209634232".into(),
+            preview: Some(crate::bilibili::BilibiliPreview {
+                end_secs: 20,
+                video_duration_secs: 60,
+            }),
+        });
+        let payload = build_archive_payload(&submit, "video", None);
+        assert_eq!(payload["charging_pay"], 1);
+        assert_eq!(payload["upower_level_id"], "1456895664209634232");
+        assert_eq!(payload["upower_mode"], 0);
+        assert_eq!(
+            payload["preview"],
+            json!({"need_preview": 1, "start_time": 0, "end_time": 20})
         );
     }
 

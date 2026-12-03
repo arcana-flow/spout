@@ -92,6 +92,7 @@ pub(crate) trait JobStore {
     fn job(&self) -> &Job;
     fn current_job(&self) -> QueueResult<Job>;
     fn cancel_requested(&self) -> QueueResult<bool>;
+    fn confirm_not_created(&self) -> QueueResult<()>;
     fn save(
         &self,
         checkpoint: Option<Value>,
@@ -112,6 +113,10 @@ impl JobStore for RunningJob {
 
     fn cancel_requested(&self) -> QueueResult<bool> {
         RunningJob::cancel_requested(self)
+    }
+
+    fn confirm_not_created(&self) -> QueueResult<()> {
+        RunningJob::confirm_not_created(self)
     }
 
     fn save(

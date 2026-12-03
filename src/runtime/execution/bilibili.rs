@@ -32,7 +32,8 @@ pub struct BilibiliJobPayload {
     #[serde(default)]
     pub hires: bool,
     #[serde(default)]
-    pub charging_pay: bool,
+    pub charging: Option<crate::bilibili::BilibiliCharging>,
+    pub save_as_draft: bool,
     #[serde(default)]
     pub up_selection_reply: bool,
     #[serde(default)]
@@ -102,6 +103,16 @@ pub fn prepare_bilibili_retry_checkpoint(
     next_creation: &CreationState,
     confirmed_no_video: bool,
 ) -> QueueResult<Option<Value>> {
+    if source
+        .result
+        .as_ref()
+        .and_then(|result| result.get("draft_id"))
+        .is_some()
+    {
+        return Err(QueueError::InvalidInput(
+            "this upload has a Bilibili draft; open the draft to review and submit it".into(),
+        ));
+    }
     let effective = resolve_initial_bili_checkpoint(source).map_err(QueueError::CorruptData)?;
     match next_creation {
         CreationState::Unconfirmed => Err(QueueError::UnconfirmedCreation {
@@ -187,6 +198,11 @@ impl<'r, 'p, S: JobStore> BilibiliQueueHooks<'r, 'p, S> {
                 next_creation.clone(),
             )
             .map_err(|e| e.to_string())?;
+        if self.creation == CreationState::Unconfirmed && next_creation == CreationState::None {
+            self.store
+                .confirm_not_created()
+                .map_err(|e| e.to_string())?;
+        }
         self.last_checkpoint = cp.clone();
         if matches!(next_creation, CreationState::Unconfirmed) {
             self.creation = CreationState::Unconfirmed;
@@ -315,7 +331,7 @@ pub(crate) fn execute_bilibili_job_with_store<S: JobStore>(
 
     if matches!(initial_cp, BilibiliCheckpoint::Unconfirmed { .. }) {
         return Ok(JobOutcome::failed(
-            "Bilibili submission outcome is unconfirmed; check Bilibili creator studio before retrying",
+            "Bilibili submission or draft outcome is unconfirmed; check Bilibili creator studio before retrying",
         )
         .with_result(json!({
             "outcome": "failed",
@@ -418,7 +434,8 @@ pub(crate) fn execute_bilibili_job_with_store<S: JobStore>(
         no_reprint: bili_cfg.no_reprint,
         dolby: bili_cfg.dolby,
         hires: bili_cfg.hires,
-        charging_pay: bili_cfg.charging_pay,
+        charging: bili_cfg.charging.clone(),
+        save_as_draft: bili_cfg.save_as_draft,
         up_selection_reply: bili_cfg.up_selection_reply,
         up_close_reply: bili_cfg.up_close_reply,
         up_close_danmu: bili_cfg.up_close_danmu,
@@ -462,6 +479,26 @@ pub(crate) fn execute_bilibili_job_with_store<S: JobStore>(
                 "studio_url": studio_url,
             })))
             .with_creation(CreationState::Known(bvid)),
+            BilibiliOutcome::DraftSaved {
+                draft_id,
+                draft_url,
+                submission_error,
+            } => {
+                // The recovery checkpoint stays unconfirmed until the terminal result is saved.
+                // A crash here must not cause an automatic duplicate draft or publication.
+                let _ = store.confirm_not_created();
+                let result = json!({
+                    "outcome": "draft_saved",
+                    "draft_id": draft_id,
+                    "draft_url": draft_url,
+                    "submission_error": submission_error,
+                });
+                match submission_error {
+                    Some(error) => JobOutcome::failed(error).with_result(result),
+                    None => JobOutcome::succeeded(Some(result)),
+                }
+                .with_creation(CreationState::None)
+            }
             BilibiliOutcome::Failed { checkpoint, error } => {
                 hooks.persist_final_best_effort(&checkpoint);
                 let creation = match (&current.creation, &checkpoint) {

@@ -32,6 +32,24 @@ spout upload clip.mp4 --platform bilibili --tid 17 --tag demo --chapters-file ch
 
 Rust callers can use `bilibili::validate_chapter_timeline` to check a timeline without probing the video. Use `bilibili::parse_chapter_timeline` for text or `BilibiliChapters::new` for explicit intervals, passing the video duration in whole seconds in either case, then assign the result to `BilibiliSubmit::chapters` as `Some(chapters)`.
 
+## Bilibili charging and drafts
+
+List the monthly charging tiers available to an authorized account:
+
+```sh
+spout bilibili charging-tiers --channel CHANNEL --json
+```
+
+Use an ID from that list for a public, original upload. To enable a preview from the start, pass an end timestamp. Spout uses `ffprobe` to determine the video duration and checks the account's current preview rules before uploading. Omit `--preview-end` to disable preview.
+
+```sh
+spout upload clip.mp4 --platform bilibili --channel CHANNEL --visibility public --tid 17 --tag demo --charging-tier TIER_ID --preview-end 00:20 --draft
+```
+
+`--draft` saves to Bilibili's draft box and prints the ID and review URL. With normal submission, an explicit Bilibili rejection after upload triggers a draft save. The job still reports the original publication failure and includes the draft ID and URL if the save succeeds. Review and submit that draft in Bilibili. A transfer failure or an unconfirmed publication response does not trigger a draft save.
+
+Rust callers can use `BilibiliClient::charging_tiers`, `BilibiliSubmit::charging` and `BilibiliSubmit::save_as_draft`. Handle `BilibiliOutcome::DraftSaved` to retrieve the draft ID, review URL and any publication rejection.
+
 ## Portable Releases
 
 Extract the archive and run `spout` (or `spout.exe`) directly. Keep the archive contents together. Spout can run from any working directory.

@@ -1678,8 +1678,10 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
 
     let preupload_hits = Arc::new(AtomicUsize::new(0));
     let cover_hits = Arc::new(AtomicUsize::new(0));
+    let draft_hits = Arc::new(AtomicUsize::new(0));
     let pre_h = Arc::clone(&preupload_hits);
     let cov_h = Arc::clone(&cover_hits);
+    let draft_h = Arc::clone(&draft_hits);
 
     let server = MockServer::start(Arc::new(move |req, base_url| {
         if req.method == "GET" && req.target.starts_with("/x/space/myinfo") {
@@ -1687,6 +1689,13 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
                 200,
                 "OK",
                 r#"{"code":0,"data":{"mid":88888,"name":"BiliUploader"}}"#,
+            );
+        }
+        if req.method == "GET" && req.target.starts_with("/x/vupre/web/archive/pre?") {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"code":0,"message":"OK","data":{"charging_pay_info":{"upower_auth":1,"upower_level_list":[{"id":"1456895664209634232","upower_title":"Tier","upower_level_str":"Monthly","level_price":3000}]}}}"#,
             );
         }
         if req.method == "GET" && req.target.starts_with("/preupload") {
@@ -1722,10 +1731,34 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
             );
         }
         if req.method == "POST" && req.target.starts_with("/x/vu/web/add/v3") {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            if body["title"] == "Fallback draft" {
+                return MockReply::json(200, "OK", r#"{"code":21583,"message":"test rejection"}"#);
+            }
+            assert_ne!(body["title"], "Explicit draft");
             return MockReply::json(
                 200,
                 "OK",
                 r#"{"code":0,"data":{"bvid":"BV1test12345","aid":45678}}"#,
+            );
+        }
+        if req.method == "POST" && req.target.starts_with("/x/vupre/web/draft/add") {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["videos"][0]["cid"], 11);
+            assert_eq!(body["videos"][0]["filename"], "bili_obj_1");
+            if body["title"] == "Explicit draft" {
+                assert_eq!(body["charging_pay"], 1);
+                assert_eq!(body["upower_level_id"], "1456895664209634232");
+                assert_eq!(body["preview"]["need_preview"], 0);
+            }
+            draft_h.fetch_add(1, Ordering::SeqCst);
+            return MockReply::json(200, "OK", r#"{"code":0,"message":"OK"}"#);
+        }
+        if req.method == "GET" && req.target.starts_with("/x/vupre/web/draft/list") {
+            return MockReply::json(
+                200,
+                "OK",
+                r#"{"code":0,"data":[{"id":21,"cid":12},{"id":"42","cid":11}]}"#,
             );
         }
         MockReply::json(404, "Not Found", "{}")
@@ -1863,4 +1896,58 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
     assert_eq!(wait_json["video_id"], "BV1test12345");
     assert_eq!(preupload_hits.load(Ordering::SeqCst), 1);
     assert_eq!(cover_hits.load(Ordering::SeqCst), 2);
+
+    let list = env.run_with_env(&["bilibili", "charging-tiers", "--json"], &bili_env_refs);
+    assert!(list.status.success());
+    assert_eq!(
+        parse_single_json(&list.stdout)[0]["id"],
+        "1456895664209634232"
+    );
+
+    let draft_args = [
+        "upload",
+        video.to_str().unwrap(),
+        "--platform",
+        "bilibili",
+        "--tid",
+        "17",
+        "--tag",
+        "rust",
+        "--visibility",
+        "public",
+        "--line",
+        "bldsa",
+        "--json",
+    ];
+    let mut args = draft_args.to_vec();
+    args.extend([
+        "--draft",
+        "--title",
+        "Explicit draft",
+        "--charging-tier",
+        "999",
+    ]);
+    let invalid = env.run_with_env(&args, &bili_env_refs);
+    assert!(!invalid.status.success());
+    assert_eq!(preupload_hits.load(Ordering::SeqCst), 1);
+
+    *args.last_mut().unwrap() = "1456895664209634232";
+    let explicit = env.run_with_env(&args, &bili_env_refs);
+    assert!(explicit.status.success(), "{:?}", explicit);
+    let explicit = parse_single_json(&explicit.stdout);
+    assert_eq!(explicit["draft_id"], "42");
+    assert_eq!(explicit["job"]["creation"]["state"], "none");
+
+    let mut args = draft_args.to_vec();
+    args.extend(["--title", "Fallback draft"]);
+    let fallback = env.run_with_env(&args, &bili_env_refs);
+    assert!(!fallback.status.success());
+    let fallback = parse_single_json(&fallback.stdout);
+    assert_eq!(fallback["draft_id"], "42");
+    assert_eq!(fallback["job"]["creation"]["state"], "none");
+    assert!(fallback["job"]["error"].as_str().unwrap().contains("21583"));
+    let id = fallback["job_id"].as_str().unwrap();
+    let retry = env.run_with_env(&["jobs", "retry", id, "--json"], &bili_env_refs);
+    assert!(!retry.status.success());
+    assert_eq!(draft_hits.load(Ordering::SeqCst), 2);
 }

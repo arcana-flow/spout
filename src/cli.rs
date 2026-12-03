@@ -30,6 +30,12 @@ pub enum Command {
     /// List, inspect, wait for, cancel, or retry upload jobs.
     Jobs(JobsArgs),
 
+    /// Query settings for the authorized Bilibili account.
+    Bilibili {
+        #[command(subcommand)]
+        command: BilibiliCommand,
+    },
+
     /// Internal detached OAuth callback worker.
     #[command(name = "_auth-worker", hide = true)]
     AuthWorker(AuthWorkerArgs),
@@ -39,6 +45,15 @@ pub enum Command {
     QueueWorker,
     #[command(name = "_check-studio-runtime", hide = true)]
     CheckStudioRuntime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum BilibiliCommand {
+    /// List available monthly charging tiers.
+    ChargingTiers {
+        #[arg(long)]
+        channel: Option<String>,
+    },
 }
 
 /// Arguments for the internal `_auth-worker` command.
@@ -243,9 +258,17 @@ pub struct UploadArgs {
     #[arg(long)]
     pub hires: bool,
 
-    /// Bilibili charging exclusive flag.
-    #[arg(long = "charging-pay")]
-    pub charging_pay: bool,
+    /// Enable Bilibili charging exclusivity with this monthly tier ID.
+    #[arg(long, value_name = "ID")]
+    pub charging_tier: Option<String>,
+
+    /// Enable a Bilibili preview from 00:00 to this timestamp (requires ffprobe).
+    #[arg(long, value_name = "TIME", requires = "charging_tier")]
+    pub preview_end: Option<String>,
+
+    /// Save the Bilibili upload as a draft for manual review.
+    #[arg(long)]
+    pub draft: bool,
 
     /// Bilibili curated comments flag (App submit API only).
     #[arg(long = "up-selection-reply")]
@@ -739,7 +762,9 @@ mod tests {
                 no_reprint: false,
                 dolby: false,
                 hires: false,
-                charging_pay: false,
+                charging_tier: None,
+                preview_end: None,
+                draft: false,
                 up_selection_reply: false,
                 up_close_reply: false,
                 up_close_danmu: false,
@@ -808,7 +833,9 @@ mod tests {
                 no_reprint: false,
                 dolby: false,
                 hires: false,
-                charging_pay: false,
+                charging_tier: None,
+                preview_end: None,
+                draft: false,
                 up_selection_reply: false,
                 up_close_reply: false,
                 up_close_danmu: false,

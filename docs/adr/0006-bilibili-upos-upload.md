@@ -57,3 +57,9 @@ Bilibili uploads do not create an archive until the final `submit` call, so Bili
 If cover upload (`cover_up`) fails, Spout returns a failure and preserves `VideoUploaded { filename, cid, cover_url: None }`. Retries resume from `VideoUploaded` without re-uploading the video. Explicit API rejection on `submit` reverts the checkpoint from `Unconfirmed` back to `VideoUploaded` so metadata can be corrected and retried, whereas unconfirmed network outcomes remain `Unconfirmed` to prevent duplicate submissions.
 
 For `code: 601` rate-limit responses during `preupload`, the library performs stateless exponential jitter backoff (up to 5 retries) before returning a rate-limit error, while the CLI and background queue enforce a cross-process per-`mid` lock file under the local state directory with 30-minute stale-lock cleanup.
+
+## Charging, Preview, and Drafts
+
+The Web upload flow gets monthly tiers and preview rules from `GET /x/vupre/web/archive/pre`. For charging, the user selects an account tier by its string ID. An optional preview starts at zero and must end inside the video and within the platform's duration limits. CLI preview and chapter inputs share a single duration probe.
+
+Explicit draft mode and fallback after a definite archive rejection use `POST /x/vupre/web/draft/add` with the completed video filename and CID. The service may acknowledge without an ID. In that case Spout looks up the draft by CID through `GET /x/vupre/web/draft/list`. A confirmed fallback preserves the publication error and returns the review URL. Draft and archive requests with uncertain results retain the durable `Unconfirmed` checkpoint to guard against duplicate writes.
