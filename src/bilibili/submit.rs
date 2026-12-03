@@ -167,16 +167,30 @@ pub fn validate_submit(
         ));
     }
     if let Some(dtime) = submit.publish_at {
+        if dtime > u64::from(u32::MAX) {
+            return Err(BilibiliError::Validation(
+                "Bilibili --publish-at exceeds the maximum supported Unix timestamp".to_string(),
+            ));
+        }
         if submit.visibility == Visibility::Private {
             return Err(BilibiliError::Validation(
-                "--publish-at cannot be combined with --visibility private on Bilibili"
-                    .to_string(),
+                "--publish-at cannot be combined with --visibility private on Bilibili".to_string(),
             ));
         }
         if dtime <= now_secs.saturating_add(SCHEDULE_LEAD_SECS) {
             return Err(BilibiliError::Validation(
                 "Bilibili --publish-at must be more than 4 hours in the future".to_string(),
             ));
+        }
+    }
+    if let Some(extra) = &submit.extra_fields {
+        let payload = archive_fields(submit, "", None);
+        for key in extra.keys() {
+            if key == "tid_v2" || payload.get(key).is_some() {
+                return Err(BilibiliError::Validation(format!(
+                    "Bilibili extra field '{key}' conflicts with an archive field"
+                )));
+            }
         }
     }
     if !creds.has_web_cookies() {
@@ -258,6 +272,21 @@ pub fn build_archive_payload(
     video_filename: &str,
     cover_url: Option<&str>,
 ) -> Value {
+    let mut payload = archive_fields(submit, video_filename, cover_url);
+    if let Some(extra) = &submit.extra_fields {
+        let fields = payload
+            .as_object_mut()
+            .expect("archive fields are an object");
+        for (key, value) in extra {
+            if key != "tid_v2" {
+                fields.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    payload
+}
+
+fn archive_fields(submit: &BilibiliSubmit, video_filename: &str, cover_url: Option<&str>) -> Value {
     let (copyright, source) = match &submit.copyright {
         Copyright::Original => (1u8, String::new()),
         Copyright::Reprint { source } => (2u8, source.clone()),
@@ -286,10 +315,6 @@ pub fn build_archive_payload(
         Visibility::Private => Some(1u8),
         Visibility::Public | Visibility::Unlisted => None,
     };
-    let dtime = submit
-        .publish_at
-        .and_then(|ts| u32::try_from(ts).ok());
-
     let mut payload = json!({
         "copyright": copyright,
         "source": source,
@@ -302,7 +327,7 @@ pub fn build_archive_payload(
         "subtitle": { "open": 0, "lan": "" },
         "tag": tag,
         "videos": videos,
-        "dtime": dtime,
+        "dtime": submit.publish_at,
         "open_subtitle": false,
         "interactive": 0,
         "dolby": u8::from(submit.dolby),
@@ -315,15 +340,8 @@ pub fn build_archive_payload(
         "up_close_danmu": submit.up_close_danmu,
     });
 
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(tid_v2) = submit.tid_v2 {
-            obj.insert("tid_v2".to_string(), json!(tid_v2));
-        }
-        if let Some(extra) = &submit.extra_fields {
-            for (k, v) in extra {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
+    if let Some(tid_v2) = submit.tid_v2 {
+        payload["tid_v2"] = json!(tid_v2);
     }
 
     payload
@@ -592,6 +610,40 @@ mod tests {
         let mut s = sample_submit();
         s.publish_at = Some(now + 5 * 3600);
         assert!(validate_submit(&s, &creds, now).is_ok());
+    }
+
+    #[test]
+    fn rejects_extra_fields_that_override_archive_fields() {
+        let mut submit = sample_submit();
+        submit.visibility = Visibility::Private;
+        submit.extra_fields = Some(HashMap::from([("is_only_self".into(), json!(0))]));
+
+        assert!(validate_submit(&submit, &sample_creds(false), 1_700_000_000).is_err());
+        assert_eq!(
+            build_archive_payload(&submit, "video", None)["is_only_self"],
+            1
+        );
+
+        submit.extra_fields = Some(HashMap::from([("custom".into(), json!(true))]));
+        assert!(validate_submit(&submit, &sample_creds(false), 1_700_000_000).is_ok());
+        assert_eq!(
+            build_archive_payload(&submit, "video", None)["custom"],
+            true
+        );
+    }
+
+    #[test]
+    fn validates_scheduled_timestamp_upper_bound() {
+        let mut submit = sample_submit();
+        let creds = sample_creds(false);
+        let now = 1_700_000_000;
+        let max = u64::from(u32::MAX);
+        submit.publish_at = Some(max);
+        assert!(validate_submit(&submit, &creds, now).is_ok());
+        assert_eq!(build_archive_payload(&submit, "video", None)["dtime"], max);
+
+        submit.publish_at = Some(max + 1);
+        assert!(validate_submit(&submit, &creds, now).is_err());
     }
 
     #[test]

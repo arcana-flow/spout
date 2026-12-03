@@ -88,9 +88,7 @@ pub fn upload_file_upos(
     let file = File::open(video_path)?;
     let total_size = file.metadata()?.len();
     if total_size == 0 {
-        return Err(BilibiliError::Validation(
-            "video file is empty".to_string(),
-        ));
+        return Err(BilibiliError::Validation("video file is empty".to_string()));
     }
 
     let url = resolve_upos_url(bucket, upos_url_override);
@@ -100,7 +98,7 @@ pub fn upload_file_upos(
         &url,
         &bucket.auth,
         &upload_id,
-        &file,
+        video_path,
         total_size,
         bucket.chunk_size,
         limit,
@@ -133,7 +131,9 @@ fn init_upload(client: &Client, url: &str, auth: &str) -> Result<String> {
     resp.get("upload_id")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| BilibiliError::Custom(format!("UPOS init response missing upload_id: {resp}")))
+        .ok_or_else(|| {
+            BilibiliError::Custom(format!("UPOS init response missing upload_id: {resp}"))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,7 +142,7 @@ fn upload_chunks_blocking(
     url: &str,
     auth: &str,
     upload_id: &str,
-    file: &File,
+    video_path: &Path,
     total_size: u64,
     chunk_size: usize,
     limit: usize,
@@ -167,9 +167,8 @@ fn upload_chunks_blocking(
     thread::scope(|scope| {
         for _ in 0..worker_count {
             let tx = tx.clone();
-            let file_res = file.try_clone();
             scope.spawn(move || {
-                let mut f = match file_res {
+                let mut f = match File::open(video_path) {
                     Ok(f) => f,
                     Err(e) => {
                         abort_ref.store(true, Ordering::SeqCst);
@@ -244,7 +243,8 @@ fn upload_chunks_blocking(
                                 break;
                             }
                             Err(err) => {
-                                if attempts < CHUNK_RETRY_LIMIT && !abort_ref.load(Ordering::SeqCst) {
+                                if attempts < CHUNK_RETRY_LIMIT && !abort_ref.load(Ordering::SeqCst)
+                                {
                                     attempts += 1;
                                     jittered_backoff_sleep(retry_base_delay, attempts);
                                     continue;
@@ -482,10 +482,10 @@ mod tests {
     fn concurrent_upos_upload_sorts_parts_and_reports_confirmed_progress() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let put_queries = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let put_requests = Arc::new(StdMutex::new(Vec::new()));
         let complete_body = Arc::new(StdMutex::new(Option::<Value>::None));
 
-        let put_queries_srv = Arc::clone(&put_queries);
+        let put_requests_srv = Arc::clone(&put_requests);
         let complete_body_srv = Arc::clone(&complete_body);
         let srv = thread::spawn(move || {
             // 1 init + 3 PUT + 1 complete = 5 requests
@@ -501,12 +501,15 @@ mod tests {
                     );
                     stream.write_all(http.as_bytes()).unwrap();
                 } else if method == "PUT" {
-                    put_queries_srv.lock().unwrap().push(target);
+                    put_requests_srv.lock().unwrap().push((target, body));
                     stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
                         .unwrap();
                 } else if method == "POST" {
-                    *complete_body_srv.lock().unwrap() = Some(serde_json::from_slice(&body).unwrap());
+                    *complete_body_srv.lock().unwrap() =
+                        Some(serde_json::from_slice(&body).unwrap());
                     let resp = r#"{"OK":1}"#;
                     let http = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -537,7 +540,7 @@ mod tests {
             &client,
             &bucket,
             tmp.path(),
-            0, // clamps to 1
+            3,
             None,
             Duration::from_millis(1),
             &mut hooks,
@@ -546,8 +549,18 @@ mod tests {
         srv.join().unwrap();
 
         assert_eq!(filename, "video_key_123");
-        assert_eq!(hooks.progress_events, vec![(4, 10), (8, 10), (10, 10)]);
-        assert_eq!(put_queries.lock().unwrap().len(), 3);
+        assert_eq!(hooks.progress_events.len(), 3);
+        assert_eq!(hooks.progress_events.last(), Some(&(10, 10)));
+        let requests = put_requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (part, expected) in [b"abcd".as_slice(), b"efgh", b"ij"].into_iter().enumerate() {
+            let query = format!("partNumber={}", part + 1);
+            let (_, body) = requests
+                .iter()
+                .find(|(target, _)| target.split(['?', '&']).any(|param| param == query))
+                .unwrap();
+            assert_eq!(body.as_slice(), expected);
+        }
         let completed = complete_body.lock().unwrap().clone().unwrap();
         assert_eq!(
             completed["parts"],
