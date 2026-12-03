@@ -25,7 +25,7 @@ pub enum Command {
     Auth(AuthArgs),
 
     /// Upload a video to a target platform channel.
-    Upload(UploadArgs),
+    Upload(Box<UploadArgs>),
 
     /// List, inspect, wait for, cancel, or retry upload jobs.
     Jobs(JobsArgs),
@@ -712,7 +712,7 @@ mod tests {
         assert!(!minimal.json);
         assert_eq!(
             minimal.command,
-            Command::Upload(UploadArgs {
+            Command::Upload(Box::new(UploadArgs {
                 video: PathBuf::from("video.mp4"),
                 platform: Platform::YouTube,
                 api: false,
@@ -746,7 +746,7 @@ mod tests {
                 submit_api: None,
                 proxy: None,
                 background: false,
-            })
+            }))
         );
 
         let studio_full = Cli::try_parse_from([
@@ -780,7 +780,7 @@ mod tests {
         assert!(studio_full.json);
         assert_eq!(
             studio_full.command,
-            Command::Upload(UploadArgs {
+            Command::Upload(Box::new(UploadArgs {
                 video: PathBuf::from("clip.mp4"),
                 platform: Platform::YouTube,
                 api: false,
@@ -814,7 +814,7 @@ mod tests {
                 submit_api: None,
                 proxy: None,
                 background: true,
-            })
+            }))
         );
 
         let bili_full = Cli::try_parse_from([

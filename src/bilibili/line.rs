@@ -304,11 +304,7 @@ pub fn resolve_line(client: &Client, member_base: &str, requested: UploadLine) -
 
 pub fn probe_line(client: &Client, member_base: &str) -> Result<Line> {
     let url = format!("{}/preupload?r=probe", member_base.trim_end_matches('/'));
-    let res: ProbeResponse = client
-        .get(url)
-        .timeout(PROBE_LIST_TIMEOUT)
-        .send()?
-        .json()?;
+    let res: ProbeResponse = client.get(url).timeout(PROBE_LIST_TIMEOUT).send()?.json()?;
     select_line(client, &res.probe, res.lines, PROBE_LINE_TIMEOUT)
 }
 
@@ -628,7 +624,8 @@ mod tests {
             let (mut s, _) = fast_listener.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
         });
 
         let probe_json = serde_json::json!({

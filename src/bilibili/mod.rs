@@ -189,7 +189,11 @@ impl BilibiliClient {
         auth::request_tv_qrcode(&self.http, &self.passport_base_url)
     }
 
-    pub fn poll_tv_qrcode(&self, auth_code: &str, timeout: Duration) -> Result<BilibiliCredentials> {
+    pub fn poll_tv_qrcode(
+        &self,
+        auth_code: &str,
+        timeout: Duration,
+    ) -> Result<BilibiliCredentials> {
         let mut creds =
             auth::poll_tv_qrcode(&self.http, &self.passport_base_url, auth_code, timeout)?;
         if let Ok((mid, uname)) = auth::fetch_my_info(&self.http, &self.api_base_url, &creds) {
@@ -406,7 +410,8 @@ impl BilibiliClient {
             cover_url.as_deref(),
         ) {
             submit::SubmitResponse::Accepted { bvid, aid } => BilibiliOutcome::Complete {
-                studio_url: format!("https://member.bilibili.com/platform/upload-manager/article"),
+                studio_url: "https://member.bilibili.com/platform/upload-manager/article"
+                    .to_string(),
                 bvid,
                 aid,
             },
@@ -646,7 +651,12 @@ mod tests {
             checkpoints: Vec::new(),
         };
 
-        let out1 = client.upload(&creds, &submit_req, BilibiliCheckpoint::NoUpload, &mut hooks1);
+        let out1 = client.upload(
+            &creds,
+            &submit_req,
+            BilibiliCheckpoint::NoUpload,
+            &mut hooks1,
+        );
         let cp_after_fail = match out1 {
             BilibiliOutcome::Failed { checkpoint, .. } => checkpoint,
             other => panic!("expected Failed on cover failure, got {other:?}"),

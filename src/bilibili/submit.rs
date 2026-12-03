@@ -61,17 +61,14 @@ impl FromStr for SubmitApi {
 }
 
 /// Copyright declaration for a Bilibili video archive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Copyright {
+    #[default]
     Original,
-    Reprint { source: String },
-}
-
-impl Default for Copyright {
-    fn default() -> Self {
-        Self::Original
-    }
+    Reprint {
+        source: String,
+    },
 }
 
 /// Target visibility on Bilibili (`Unlisted` is unsupported on Bilibili).

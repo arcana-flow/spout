@@ -1694,18 +1694,20 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
             return MockReply::json(
                 200,
                 "OK",
-                &format!(
+                format!(
                     r#"{{"chunk_size":1024,"auth":"upos-auth","endpoint":"{base_url}/upos","biz_id":11,"upos_uri":"upos://ugc/bili_obj_1.mp4"}}"#
                 ),
             );
         }
-        if req.method == "POST" && req.target.contains("/upos/") && req.target.contains("?uploads") {
+        if req.method == "POST" && req.target.contains("/upos/") && req.target.contains("?uploads")
+        {
             return MockReply::json(200, "OK", r#"{"upload_id":"upos-uid-1"}"#);
         }
         if req.method == "PUT" && req.target.contains("/upos/") {
             return MockReply::json(200, "OK", "");
         }
-        if req.method == "POST" && req.target.contains("/upos/") && req.target.contains("uploadId=") {
+        if req.method == "POST" && req.target.contains("/upos/") && req.target.contains("uploadId=")
+        {
             return MockReply::json(200, "OK", r#"{"OK":1}"#);
         }
         if req.method == "POST" && req.target.starts_with("/x/vu/web/cover/up") {
@@ -1739,14 +1741,20 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
         ("SPOUT_BILIBILI_MEMBER_BASE_URL", server.base_url.as_str()),
         ("SPOUT_BILIBILI_PASSPORT_BASE_URL", server.base_url.as_str()),
         ("SPOUT_BILIBILI_API_BASE_URL", server.base_url.as_str()),
-        ("SPOUT_BILIBILI_UPOS_BASE_URL", &format!("{}/upos", server.base_url)),
+        (
+            "SPOUT_BILIBILI_UPOS_BASE_URL",
+            &format!("{}/upos", server.base_url),
+        ),
         ("SPOUT_BILIBILI_RETRY_BASE_DELAY_MS", "1"),
     ];
     let bili_env_owned: Vec<(&str, String)> = vec![
         ("SPOUT_BILIBILI_MEMBER_BASE_URL", server.base_url.clone()),
         ("SPOUT_BILIBILI_PASSPORT_BASE_URL", server.base_url.clone()),
         ("SPOUT_BILIBILI_API_BASE_URL", server.base_url.clone()),
-        ("SPOUT_BILIBILI_UPOS_BASE_URL", format!("{}/upos", server.base_url)),
+        (
+            "SPOUT_BILIBILI_UPOS_BASE_URL",
+            format!("{}/upos", server.base_url),
+        ),
         ("SPOUT_BILIBILI_RETRY_BASE_DELAY_MS", "1".to_string()),
     ];
     let bili_env_refs: Vec<(&str, &str)> = bili_env_owned

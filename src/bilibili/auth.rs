@@ -127,8 +127,9 @@ impl BilibiliCredentials {
         if value.get("mid").and_then(Value::as_str).is_some()
             && value.get("cookies").and_then(Value::as_array).is_some()
         {
-            let creds: Self = serde_json::from_value(value)
-                .map_err(|e| BilibiliError::Auth(format!("invalid Bilibili credentials JSON: {e}")))?;
+            let creds: Self = serde_json::from_value(value).map_err(|e| {
+                BilibiliError::Auth(format!("invalid Bilibili credentials JSON: {e}"))
+            })?;
             if !creds.has_web_cookies() {
                 return Err(BilibiliError::Auth(
                     "Bilibili credentials must contain SESSDATA and bili_jct".to_string(),
@@ -157,7 +158,10 @@ impl BilibiliCredentials {
                 cookies.push(BiliCookie {
                     name: name.to_string(),
                     value: val.to_string(),
-                    domain: item.get("domain").and_then(Value::as_str).map(str::to_string),
+                    domain: item
+                        .get("domain")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     expires: item.get("expires").and_then(Value::as_u64),
                 });
             }
@@ -173,9 +177,11 @@ impl BilibiliCredentials {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let mid_from_token = token_info
-                .and_then(|t| t.get("mid"))
-                .and_then(|m| m.as_u64().map(|n| n.to_string()).or_else(|| m.as_str().map(str::to_string)));
+            let mid_from_token = token_info.and_then(|t| t.get("mid")).and_then(|m| {
+                m.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| m.as_str().map(str::to_string))
+            });
             let mid_from_cookie = cookies
                 .iter()
                 .find(|c| c.name == "DedeUserID")
@@ -187,7 +193,9 @@ impl BilibiliCredentials {
                     BilibiliError::Auth("cookie JSON missing mid / DedeUserID".to_string())
                 })?;
 
-            let expires_in = token_info.and_then(|t| t.get("expires_in")).and_then(Value::as_u64);
+            let expires_in = token_info
+                .and_then(|t| t.get("expires_in"))
+                .and_then(Value::as_u64);
             let expires_at = expires_in.map(|secs| now_unix().saturating_add(secs));
             let uname = value
                 .get("uname")
@@ -613,11 +621,8 @@ pub fn md5_hex(input: &[u8]) -> String {
     let mut c0: u32 = 0x98badcfe;
     let mut d0: u32 = 0x10325476;
 
-    for chunk in padded.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            m[i] = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-        }
+    for chunk in padded.as_chunks::<64>().0 {
+        let m = chunk.as_chunks::<4>().0;
 
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -633,7 +638,7 @@ pub fn md5_hex(input: &[u8]) -> String {
             let sum = a
                 .wrapping_add(f)
                 .wrapping_add(K[i])
-                .wrapping_add(m[g]);
+                .wrapping_add(u32::from_le_bytes(m[g]));
             b = b.wrapping_add(sum.rotate_left(S[i]));
             a = temp;
         }

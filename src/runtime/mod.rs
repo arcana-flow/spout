@@ -29,8 +29,8 @@ use crate::studio::validator::is_valid_channel_id;
 use crate::upload::YouTube;
 
 use execution::{
-    BilibiliJobPayload, BlockedInfo, JobPayload, ProgressCallback,
-    build_bilibili_client_from_env, execute_upload_job, resolve_title,
+    BilibiliJobPayload, BlockedInfo, JobPayload, ProgressCallback, build_bilibili_client_from_env,
+    execute_upload_job, resolve_title,
 };
 use output::{
     AuthListOutput, ErrorOutput, JobView, QueuedJobOutput, WorkerReadiness, print_auth_list_text,
@@ -263,7 +263,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, RuntimeError> {
             AuthCommand::List(args) => handle_auth_list(args, json_mode),
         },
         Command::AuthWorker(args) => handle_auth_worker(args),
-        Command::Upload(args) => handle_upload(args, json_mode),
+        Command::Upload(args) => handle_upload(*args, json_mode),
         Command::Jobs(jobs_args) => jobs::handle(jobs_args.command, json_mode),
         Command::QueueWorker => handle_queue_worker(),
         Command::CheckStudioRuntime => {
@@ -473,13 +473,16 @@ fn handle_bilibili_auth_login(
                 "--timeout-secs must be between 1 and {MAX_AUTH_TIMEOUT_SECS}"
             )));
         }
-        let session = client
-            .request_tv_qrcode()
-            .map_err(|e| RuntimeError::Internal(format!("failed to request Bilibili QR code: {e}")))?;
+        let session = client.request_tv_qrcode().map_err(|e| {
+            RuntimeError::Internal(format!("failed to request Bilibili QR code: {e}"))
+        })?;
         if json_mode {
             eprintln!("Scan Bilibili QR URL to authorize: {}", session.url);
         } else {
-            println!("Scan this URL with the Bilibili app to authorize Spout:\n{}", session.url);
+            println!(
+                "Scan this URL with the Bilibili app to authorize Spout:\n{}",
+                session.url
+            );
             let _ = io::stdout().flush();
         }
         client
@@ -605,10 +608,7 @@ fn select_channel_interactively(channels: &[ChannelInfo]) -> Result<usize, AuthE
 
 fn handle_auth_list(args: AuthListArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
     let (youtube_channels, bilibili_channels) = match args.platform {
-        None => (
-            auth::list_channels()?,
-            auth::list_bilibili_channels()?,
-        ),
+        None => (auth::list_channels()?, auth::list_bilibili_channels()?),
         Some(Platform::YouTube) => (auth::list_channels()?, Vec::new()),
         Some(Platform::Bilibili) => (auth::list_bilibili_channels()?, Vec::new()),
     };
@@ -735,7 +735,9 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
                 None,
             )
         }
-        UploadRoute::Upos => unreachable!("Bilibili uploads are dispatched in handle_bilibili_upload"),
+        UploadRoute::Upos => {
+            unreachable!("Bilibili uploads are dispatched in handle_bilibili_upload")
+        }
     };
 
     let persisted_audience = match route {
@@ -872,11 +874,15 @@ fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode,
     let publish_at_opt = args.publish_at.as_ref().map(|_| publish_at_unix);
 
     let line = match args.line.as_deref() {
-        Some(raw) => raw.parse::<UploadLine>().map_err(RuntimeError::InvalidInput)?,
+        Some(raw) => raw
+            .parse::<UploadLine>()
+            .map_err(RuntimeError::InvalidInput)?,
         None => UploadLine::Auto,
     };
     let submit_api = match args.submit_api.as_deref() {
-        Some(raw) => raw.parse::<SubmitApi>().map_err(RuntimeError::InvalidInput)?,
+        Some(raw) => raw
+            .parse::<SubmitApi>()
+            .map_err(RuntimeError::InvalidInput)?,
         None => SubmitApi::Web,
     };
     let extra_fields = match args.extra_fields.as_deref() {

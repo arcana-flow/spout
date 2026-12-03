@@ -267,7 +267,8 @@ pub fn build_bilibili_client_from_env(proxy: Option<&str>) -> Result<BilibiliCli
         BilibiliClient::with_base_urls(
             proxy,
             member.unwrap_or_else(|| crate::bilibili::DEFAULT_MEMBER_BASE_URL.to_string()),
-            passport.unwrap_or_else(|| crate::bilibili::auth::DEFAULT_PASSPORT_BASE_URL.to_string()),
+            passport
+                .unwrap_or_else(|| crate::bilibili::auth::DEFAULT_PASSPORT_BASE_URL.to_string()),
             api.unwrap_or_else(|| crate::bilibili::auth::DEFAULT_API_BASE_URL.to_string()),
         )
     } else {
@@ -295,8 +296,10 @@ pub(crate) fn execute_bilibili_job_with_store<S: JobStore>(
 ) -> QueueResult<JobOutcome> {
     let job = store.job();
     let Some(bili_cfg) = payload.bilibili.as_ref() else {
-        return Ok(JobOutcome::failed("missing bilibili configuration in job payload")
-            .with_creation(job.creation.clone()));
+        return Ok(
+            JobOutcome::failed("missing bilibili configuration in job payload")
+                .with_creation(job.creation.clone()),
+        );
     };
 
     let initial_cp = match resolve_initial_bili_checkpoint(job) {
@@ -441,49 +444,48 @@ pub(crate) fn execute_bilibili_job_with_store<S: JobStore>(
     let outcome = client.upload(&creds, &submit, initial_cp, &mut hooks);
     let current = store.current_job().unwrap_or_else(|_| job.clone());
 
-    let mapped = match outcome {
-        BilibiliOutcome::Complete {
-            bvid,
-            aid,
-            studio_url,
-        } => JobOutcome::succeeded(Some(json!({
-            "outcome": "complete",
-            "video_id": bvid,
-            "aid": aid,
-            "studio_url": studio_url,
-        })))
-        .with_creation(CreationState::Known(bvid)),
-        BilibiliOutcome::Failed { checkpoint, error } => {
-            hooks.persist_final_best_effort(&checkpoint);
-            let creation = match (&current.creation, &checkpoint) {
-                (CreationState::Known(id), _) => CreationState::Known(id.clone()),
-                (_, BilibiliCheckpoint::Unconfirmed { .. }) | (CreationState::Unconfirmed, _) => {
-                    CreationState::Unconfirmed
-                }
-                _ => CreationState::None,
-            };
-            JobOutcome::failed(error)
-                .with_result(json!({
-                    "outcome": "failed",
-                    "checkpoint": checkpoint,
-                }))
-                .with_creation(creation)
-        }
-        BilibiliOutcome::Cancelled { checkpoint } => {
-            hooks.persist_final_best_effort(&checkpoint);
-            let creation = match (&current.creation, &checkpoint) {
-                (CreationState::Known(id), _) => CreationState::Known(id.clone()),
-                (_, BilibiliCheckpoint::Unconfirmed { .. }) | (CreationState::Unconfirmed, _) => {
-                    CreationState::Unconfirmed
-                }
-                _ => CreationState::None,
-            };
-            JobOutcome::cancelled(Some(json!({
-                "outcome": "cancelled",
-                "checkpoint": checkpoint,
+    let mapped =
+        match outcome {
+            BilibiliOutcome::Complete {
+                bvid,
+                aid,
+                studio_url,
+            } => JobOutcome::succeeded(Some(json!({
+                "outcome": "complete",
+                "video_id": bvid,
+                "aid": aid,
+                "studio_url": studio_url,
             })))
-            .with_creation(creation)
-        }
-    };
+            .with_creation(CreationState::Known(bvid)),
+            BilibiliOutcome::Failed { checkpoint, error } => {
+                hooks.persist_final_best_effort(&checkpoint);
+                let creation = match (&current.creation, &checkpoint) {
+                    (CreationState::Known(id), _) => CreationState::Known(id.clone()),
+                    (_, BilibiliCheckpoint::Unconfirmed { .. })
+                    | (CreationState::Unconfirmed, _) => CreationState::Unconfirmed,
+                    _ => CreationState::None,
+                };
+                JobOutcome::failed(error)
+                    .with_result(json!({
+                        "outcome": "failed",
+                        "checkpoint": checkpoint,
+                    }))
+                    .with_creation(creation)
+            }
+            BilibiliOutcome::Cancelled { checkpoint } => {
+                hooks.persist_final_best_effort(&checkpoint);
+                let creation = match (&current.creation, &checkpoint) {
+                    (CreationState::Known(id), _) => CreationState::Known(id.clone()),
+                    (_, BilibiliCheckpoint::Unconfirmed { .. })
+                    | (CreationState::Unconfirmed, _) => CreationState::Unconfirmed,
+                    _ => CreationState::None,
+                };
+                JobOutcome::cancelled(Some(json!({
+                    "outcome": "cancelled",
+                    "checkpoint": checkpoint,
+                })))
+                .with_creation(creation)
+            }
+        };
     Ok(mapped)
 }

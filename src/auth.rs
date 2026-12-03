@@ -478,10 +478,7 @@ pub fn load_and_refresh_bilibili_credentials_in(
     client: &crate::bilibili::BilibiliClient,
 ) -> Result<crate::bilibili::BilibiliCredentials, AuthError> {
     let creds = load_bilibili_credentials_in(dir, channel_id)?;
-    let has_refresh_pair = creds
-        .access_token
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
+    let has_refresh_pair = creds.access_token.as_deref().is_some_and(|s| !s.is_empty())
         && creds
             .refresh_token
             .as_deref()
@@ -3104,10 +3101,7 @@ mod tests {
     fn bilibili_credentials_encrypt_list_and_refresh() {
         use crate::bilibili::{BiliCookie, BilibiliClient, BilibiliCredentials};
 
-        let dir = env::temp_dir().join(format!(
-            "spout-bili-auth-{}",
-            random_urlsafe(8).unwrap()
-        ));
+        let dir = env::temp_dir().join(format!("spout-bili-auth-{}", random_urlsafe(8).unwrap()));
         let creds = BilibiliCredentials {
             mid: "777888".into(),
             uname: "BiliTester".into(),
@@ -3181,10 +3175,7 @@ mod tests {
 
     #[test]
     fn bilibili_rate_limit_lock_enforces_mutual_exclusion_and_cleans_up() {
-        let dir = env::temp_dir().join(format!(
-            "spout-bili-lock-{}",
-            random_urlsafe(8).unwrap()
-        ));
+        let dir = env::temp_dir().join(format!("spout-bili-lock-{}", random_urlsafe(8).unwrap()));
         let mut lock1 = BilibiliRateLimitLock::new_in(&dir, "12345").unwrap();
         assert!(!lock1.is_locked());
         assert!(lock1.try_acquire().unwrap());
@@ -3198,7 +3189,11 @@ mod tests {
         assert!(!lock2.is_locked());
         assert!(lock2.try_acquire().unwrap());
         drop(lock2);
-        assert!(!BilibiliRateLimitLock::new_in(&dir, "12345").unwrap().is_locked());
+        assert!(
+            !BilibiliRateLimitLock::new_in(&dir, "12345")
+                .unwrap()
+                .is_locked()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

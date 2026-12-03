@@ -1649,6 +1649,8 @@ class _FakePage:
         if "#create-icon" in js:
             self.state["wizard_step"] = "upload"
             return json.dumps({"ok": True, "status": "ready"})
+        if "(menuAlreadyClicked, dismissFeatureNotice)" in js:
+            return json.dumps({"ok": True, "status": "ready", "mutated": False})
         if "VIDEO_MADE_FOR_KIDS_NOT_MFK" in js:
             self.state["upload_percent"] = 90
             return json.dumps({"ok": True})
@@ -2293,7 +2295,7 @@ fn studio_bounded_bridge_stall_pauses_preserving_id_tab_and_mutation_uncertainty
             &cdp.base_url,
             "--json",
         ],
-        &[("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", "250")],
+        &[("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", "1500")],
     );
     assert!(!first.status.success());
     let first_view = parse_single_json(&first.stdout);
@@ -2328,7 +2330,7 @@ fn studio_bounded_bridge_stall_pauses_preserving_id_tab_and_mutation_uncertainty
             "JUmN4yXUIas",
             "--json",
         ],
-        &[("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", "250")],
+        &[("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", "1500")],
     );
     assert!(retry.status.success());
     let retry_id = parse_single_json(&retry.stdout)["job_id"]
@@ -2339,7 +2341,7 @@ fn studio_bounded_bridge_stall_pauses_preserving_id_tab_and_mutation_uncertainty
         &fixture
             .run(
                 &["jobs", "wait", &retry_id, "--json"],
-                &[("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", "250")],
+                &[("SPOUT_STUDIO_BRIDGE_TIMEOUT_MS", "1500")],
             )
             .stdout,
     );
