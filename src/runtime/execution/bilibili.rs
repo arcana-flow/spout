@@ -41,6 +41,7 @@ pub struct BilibiliJobPayload {
     pub up_close_danmu: bool,
     #[serde(default)]
     pub extra_fields: Option<HashMap<String, Value>>,
+    pub chapters: Option<crate::bilibili::BilibiliChapters>,
     #[serde(default)]
     pub line: UploadLine,
     #[serde(default = "default_limit")]
@@ -84,6 +85,7 @@ fn resolve_initial_bili_checkpoint(job: &Job) -> Result<BilibiliCheckpoint, Stri
             Some(cp @ BilibiliCheckpoint::Unconfirmed { .. }) => Ok(cp),
             _ => Ok(BilibiliCheckpoint::Unconfirmed {
                 filename: String::new(),
+                cid: 0,
                 cover_url: None,
             }),
         },
@@ -111,6 +113,7 @@ pub fn prepare_bilibili_retry_checkpoint(
         CreationState::None => match effective {
             BilibiliCheckpoint::Unconfirmed {
                 filename,
+                cid,
                 cover_url,
             } => {
                 if !confirmed_no_video {
@@ -123,6 +126,7 @@ pub fn prepare_bilibili_retry_checkpoint(
                 } else {
                     let next = BilibiliCheckpoint::VideoUploaded {
                         filename,
+                        cid,
                         cover_url,
                     };
                     Ok(Some(serde_json::to_value(next)?))
@@ -419,6 +423,7 @@ pub(crate) fn execute_bilibili_job_with_store<S: JobStore>(
         up_close_reply: bili_cfg.up_close_reply,
         up_close_danmu: bili_cfg.up_close_danmu,
         extra_fields: bili_cfg.extra_fields.clone(),
+        chapters: bili_cfg.chapters.clone(),
         line: bili_cfg.line,
         limit: bili_cfg.limit,
         chunk_size: bili_cfg.chunk_size,

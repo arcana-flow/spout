@@ -34,14 +34,26 @@ Spout validates Bilibili constraints before starting network transfer:
 - `--tid` and at least one `--tag` are required.
 - `--copyright` defaults to `original` (`1`); `reprint` (`2`) requires `--source`.
 
+## Verified Chapter API Behavior
+
+The Bilibili web uploader uses the ordinary UPOS `/preupload` response's `biz_id` as the video part's CID. Its chapter editor can save chapters for that CID before archive submission.
+
+A live test using an authenticated creator session confirmed that `POST /x/web/card/pre/chapter/submit` accepts the CID before the first video chunk is sent. The form body used `cid`, `chapters` (a JSON string containing `from` and `to` in seconds and `content` for each title), `permanent=true`, and `csrf` from the `bili_jct` cookie. The response returned `code: 0`, and `GET /x/web/allcards?cid=<cid>` returned a chapter record in `data.catalog` with `type: 2`. The test transferred no video data and submitted no archive.
+
+The CLI accepts a chapter timeline through `--chapters-file`. Each line provides a timestamp and title. A chapter ends at the next chapter's start, and the final chapter ends at the video duration. Spout uses `ffprobe` to obtain that duration before starting the upload when the caller supplies a chapter file.
+
+The Rust library accepts chapter intervals and the caller's video duration through `BilibiliSubmit::chapters`. Both entry points require the Web submission API and validate the chapter editor's count, title length, and duration limits before transferring media.
+
+Spout saves the uploaded filename and CID after UPOS completes, then writes any requested chapters before submitting the archive. A chapter write failure stops the job before archive submission. Retrying uses the saved CID and completed UPOS object.
+
 ## Checkpoints, Cover Failure, and Rate Limiting
 
 Bilibili uploads do not create an archive until the final `submit` call, so Bilibili does not produce `Partial` success. Instead, `BilibiliCheckpoint` tracks:
 
 - `NoUpload`: No UPOS object has been completed.
-- `VideoUploaded { filename, cover_url }`: UPOS `complete` succeeded and produced the server object key `filename` (and optional uploaded `cover_url`).
-- `Unconfirmed { filename, cover_url }`: Final submission was dispatched but its outcome could not be confirmed due to transport failure or timeout.
+- `VideoUploaded { filename, cid, cover_url }`: UPOS `complete` succeeded. The checkpoint records the server object key, CID, and optional uploaded cover URL.
+- `Unconfirmed { filename, cid, cover_url }`: Final submission was dispatched but its outcome could not be confirmed due to transport failure or timeout.
 
-If cover upload (`cover_up`) fails, Spout returns a failure and preserves `VideoUploaded { filename, cover_url: None }` rather than silently dropping the cover. Retries resume from `VideoUploaded` without re-uploading the video. Explicit API rejection on `submit` reverts the checkpoint from `Unconfirmed` back to `VideoUploaded` so metadata can be corrected and retried, whereas unconfirmed network outcomes remain `Unconfirmed` to prevent duplicate submissions.
+If cover upload (`cover_up`) fails, Spout returns a failure and preserves `VideoUploaded { filename, cid, cover_url: None }`. Retries resume from `VideoUploaded` without re-uploading the video. Explicit API rejection on `submit` reverts the checkpoint from `Unconfirmed` back to `VideoUploaded` so metadata can be corrected and retried, whereas unconfirmed network outcomes remain `Unconfirmed` to prevent duplicate submissions.
 
 For `code: 601` rate-limit responses during `preupload`, the library performs stateless exponential jitter backoff (up to 5 retries) before returning a rate-limit error, while the CLI and background queue enforce a cross-process per-`mid` lock file under the local state directory with 30-minute stale-lock cleanup.

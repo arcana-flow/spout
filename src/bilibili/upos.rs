@@ -26,7 +26,7 @@ pub struct UposBucket {
     pub chunk_size: usize,
     pub auth: String,
     pub endpoint: String,
-    pub biz_id: usize,
+    pub biz_id: u64,
     pub upos_uri: String,
 }
 
@@ -303,7 +303,7 @@ fn complete_upload(
     url: &str,
     auth: &str,
     upload_id: &str,
-    biz_id: usize,
+    biz_id: u64,
     parts: &[UposPart],
     video_path: &Path,
     retry_base_delay: Duration,

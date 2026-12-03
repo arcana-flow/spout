@@ -14,6 +14,24 @@ Spout is a command-line tool for uploading videos to YouTube. The default workfl
 
    On Windows PowerShell, use `.\spout.exe` in place of `./spout`.
 
+## Bilibili chapters
+
+For Bilibili Web submissions, pass `--chapters-file` with a UTF-8 timeline such as:
+
+```text
+00:00 开场
+02:30 正文
+06:15 总结
+```
+
+Start at `00:00` and list each chapter in increasing time order. Use `MM:SS` or `HH:MM:SS`. Bilibili supports up to 10 chapters, titles up to 16 characters as counted by its web editor, and chapters at least 5 seconds long in videos at least 60 seconds long. Put `ffprobe` on `PATH` so Spout can determine the video's duration for the last chapter.
+
+```sh
+spout upload clip.mp4 --platform bilibili --tid 17 --tag demo --chapters-file chapters.txt
+```
+
+Rust callers can use `bilibili::validate_chapter_timeline` to check a timeline without probing the video. Use `bilibili::parse_chapter_timeline` for text or `BilibiliChapters::new` for explicit intervals, passing the video duration in whole seconds in either case, then assign the result to `BilibiliSubmit::chapters` as `Some(chapters)`.
+
 ## Portable Releases
 
 Extract the archive and run `spout` (or `spout.exe`) directly. Keep the archive contents together. Spout can run from any working directory.

@@ -1,6 +1,7 @@
 //! Blocking Bilibili UPOS upload and archive submission client.
 
 pub mod auth;
+mod chapters;
 pub mod line;
 pub mod submit;
 pub mod upos;
@@ -12,6 +13,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use chapters::{
+    BilibiliChapter, BilibiliChapters, parse_chapter_timeline, validate_chapter_timeline,
+};
 
 pub use auth::{BiliCookie, BilibiliCredentials, QrCodeSession};
 pub use line::{Line, UploadLine};
@@ -61,10 +66,12 @@ pub enum BilibiliCheckpoint {
     NoUpload,
     VideoUploaded {
         filename: String,
+        cid: u64,
         cover_url: Option<String>,
     },
     Unconfirmed {
         filename: String,
+        cid: u64,
         cover_url: Option<String>,
     },
 }
@@ -230,7 +237,7 @@ impl BilibiliClient {
             };
         }
 
-        let (filename, mut cover_url) = match initial {
+        let (filename, cid, mut cover_url) = match initial {
             BilibiliCheckpoint::Unconfirmed { .. } => {
                 return BilibiliOutcome::Failed {
                     checkpoint: initial,
@@ -239,8 +246,9 @@ impl BilibiliClient {
             }
             BilibiliCheckpoint::VideoUploaded {
                 filename,
+                cid,
                 cover_url,
-            } => (filename, cover_url),
+            } => (filename, cid, cover_url),
             BilibiliCheckpoint::NoUpload => {
                 if hooks.is_cancelled() {
                     return BilibiliOutcome::Cancelled {
@@ -313,6 +321,7 @@ impl BilibiliClient {
 
                 let cp = BilibiliCheckpoint::VideoUploaded {
                     filename: uploaded_filename.clone(),
+                    cid: bucket.biz_id,
                     cover_url: None,
                 };
                 if let Err(err) = hooks.checkpoint(&cp) {
@@ -321,7 +330,7 @@ impl BilibiliClient {
                         error: format!("failed to persist checkpoint: {err}"),
                     };
                 }
-                (uploaded_filename, None)
+                (uploaded_filename, bucket.biz_id, None)
             }
         };
 
@@ -329,6 +338,7 @@ impl BilibiliClient {
             return BilibiliOutcome::Cancelled {
                 checkpoint: BilibiliCheckpoint::VideoUploaded {
                     filename,
+                    cid,
                     cover_url,
                 },
             };
@@ -344,6 +354,7 @@ impl BilibiliClient {
                     return BilibiliOutcome::Failed {
                         checkpoint: BilibiliCheckpoint::VideoUploaded {
                             filename,
+                            cid,
                             cover_url: None,
                         },
                         error: format!("failed to read cover image {}: {e}", thumb_path.display()),
@@ -355,6 +366,7 @@ impl BilibiliClient {
                     cover_url = Some(url.clone());
                     let cp = BilibiliCheckpoint::VideoUploaded {
                         filename: filename.clone(),
+                        cid,
                         cover_url: Some(url),
                     };
                     if let Err(err) = hooks.checkpoint(&cp) {
@@ -368,6 +380,7 @@ impl BilibiliClient {
                     return BilibiliOutcome::Failed {
                         checkpoint: BilibiliCheckpoint::VideoUploaded {
                             filename,
+                            cid,
                             cover_url: None,
                         },
                         error: e.to_string(),
@@ -380,21 +393,53 @@ impl BilibiliClient {
             return BilibiliOutcome::Cancelled {
                 checkpoint: BilibiliCheckpoint::VideoUploaded {
                     filename,
+                    cid,
                     cover_url,
                 },
             };
+        }
+
+        if let Some(chapters) = &submit_req.chapters {
+            let result = chapters::save_chapters(
+                &self.http,
+                &self.member_base_url,
+                creds,
+                cid,
+                chapters.chapters(),
+            );
+            if let Err(err) = result {
+                return BilibiliOutcome::Failed {
+                    checkpoint: BilibiliCheckpoint::VideoUploaded {
+                        filename,
+                        cid,
+                        cover_url,
+                    },
+                    error: format!("failed to save Bilibili chapters: {err}"),
+                };
+            }
+            if hooks.is_cancelled() {
+                return BilibiliOutcome::Cancelled {
+                    checkpoint: BilibiliCheckpoint::VideoUploaded {
+                        filename,
+                        cid,
+                        cover_url,
+                    },
+                };
+            }
         }
 
         // Record Unconfirmed right before dispatching archive submission so a crash mid-flight
         // cannot trigger a blind duplicate submission on retry.
         let unconfirmed_cp = BilibiliCheckpoint::Unconfirmed {
             filename: filename.clone(),
+            cid,
             cover_url: cover_url.clone(),
         };
         if let Err(err) = hooks.checkpoint(&unconfirmed_cp) {
             return BilibiliOutcome::Failed {
                 checkpoint: BilibiliCheckpoint::VideoUploaded {
                     filename,
+                    cid,
                     cover_url,
                 },
                 error: format!("failed to persist pre-submit checkpoint: {err}"),
@@ -420,6 +465,7 @@ impl BilibiliClient {
                 // so the caller can fix metadata and retry without re-uploading the video.
                 let reverted = BilibiliCheckpoint::VideoUploaded {
                     filename,
+                    cid,
                     cover_url,
                 };
                 let _ = hooks.checkpoint(&reverted);
@@ -523,6 +569,7 @@ mod tests {
             up_close_reply: false,
             up_close_danmu: false,
             extra_fields: None,
+            chapters: None,
             line: UploadLine::Bldsa,
             limit: 2,
             chunk_size: None,
@@ -530,7 +577,7 @@ mod tests {
         }
     }
 
-    fn read_req(stream: &mut std::net::TcpStream) -> (String, String) {
+    fn read_req(stream: &mut std::net::TcpStream) -> (String, String, String) {
         let mut raw = Vec::new();
         let mut buf = [0u8; 4096];
         let mut header_end = 0;
@@ -558,23 +605,23 @@ mod tests {
                 }
             })
             .unwrap_or(0);
-        let mut body_len = raw.len().saturating_sub(header_end);
-        while body_len < content_len {
+        while raw.len().saturating_sub(header_end) < content_len {
             let n = stream.read(&mut buf).unwrap();
             if n == 0 {
                 break;
             }
-            body_len += n;
+            raw.extend_from_slice(&buf[..n]);
         }
         let mut parts = first_line.split_whitespace();
         (
             parts.next().unwrap_or("").to_string(),
             parts.next().unwrap_or("").to_string(),
+            String::from_utf8_lossy(&raw[header_end..]).into_owned(),
         )
     }
 
     #[test]
-    fn cover_failure_preserves_video_uploaded_and_retry_skips_upos() {
+    fn cover_and_chapter_failures_preserve_uploaded_video_for_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let preupload_hits = Arc::new(AtomicUsize::new(0));
@@ -583,11 +630,11 @@ mod tests {
         let cov_h = Arc::clone(&cover_hits);
 
         let srv = thread::spawn(move || {
-            // Run 1: preupload + init + 1 put + complete + cover_up(500) = 5 reqs
-            // Run 2 (retry from VideoUploaded): cover_up(200) + submit(200) = 2 reqs
-            for _ in 0..7 {
+            let mut chapter_hits = 0;
+            // First attempt stops at cover, second at chapters, third submits.
+            for _ in 0..9 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let (method, target) = read_req(&mut stream);
+                let (method, target, request_body) = read_req(&mut stream);
                 let (status, body) = if target.starts_with("/preupload") {
                     pre_h.fetch_add(1, Ordering::SeqCst);
                     (
@@ -613,7 +660,34 @@ mod tests {
                                 .to_string(),
                         )
                     }
+                } else if target == "/x/web/card/pre/chapter/submit" {
+                    assert_eq!(method, "POST");
+                    let fields: std::collections::HashMap<_, _> =
+                        reqwest::Url::parse(&format!("http://localhost/?{request_body}"))
+                            .unwrap()
+                            .query_pairs()
+                            .into_owned()
+                            .collect();
+                    assert_eq!(fields["cid"], "7");
+                    assert_eq!(fields["permanent"], "true");
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&fields["chapters"]).unwrap(),
+                        serde_json::json!([
+                            {"from": 0, "to": 150, "content": "开场"},
+                            {"from": 150, "to": 360, "content": "正文"}
+                        ])
+                    );
+                    chapter_hits += 1;
+                    if chapter_hits == 1 {
+                        (
+                            "200 OK",
+                            r#"{"code":-400,"message":"test rejection"}"#.into(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"code":0}"#.into())
+                    }
                 } else if target.starts_with("/x/vu/web/add/v3") {
+                    assert_eq!(chapter_hits, 2);
                     (
                         "200 OK",
                         r#"{"code":0,"data":{"bvid":"BV1xx411c7mD","aid":999}}"#.to_string(),
@@ -645,7 +719,9 @@ mod tests {
         .with_upos_url_override(format!("http://{addr}/upos"))
         .with_retry_base_delay(Duration::from_millis(1));
 
-        let submit_req = test_submit(video.path().to_path_buf(), Some(thumb.path().to_path_buf()));
+        let mut submit_req =
+            test_submit(video.path().to_path_buf(), Some(thumb.path().to_path_buf()));
+        submit_req.chapters = Some(parse_chapter_timeline("00:00 开场\n02:30 正文", 360).unwrap());
         let creds = test_creds();
         let mut hooks1 = TestHooks {
             checkpoints: Vec::new(),
@@ -665,6 +741,7 @@ mod tests {
             cp_after_fail,
             BilibiliCheckpoint::VideoUploaded {
                 filename: "vid_key".into(),
+                cid: 7,
                 cover_url: None
             }
         );
@@ -673,11 +750,24 @@ mod tests {
             checkpoints: Vec::new(),
         };
         let out2 = client.upload(&creds, &submit_req, cp_after_fail, &mut hooks2);
+        let BilibiliOutcome::Failed { checkpoint, error } = out2 else {
+            panic!("expected chapter failure, got {out2:?}");
+        };
+        assert!(error.contains("test rejection"));
+        assert_eq!(
+            checkpoint,
+            BilibiliCheckpoint::VideoUploaded {
+                filename: "vid_key".into(),
+                cid: 7,
+                cover_url: Some("https://i0.hdslb.com/cover.jpg".into()),
+            }
+        );
+        let out3 = client.upload(&creds, &submit_req, checkpoint, &mut hooks2);
         srv.join().unwrap();
 
         assert_eq!(preupload_hits.load(Ordering::SeqCst), 1);
         assert_eq!(
-            out2,
+            out3,
             BilibiliOutcome::Complete {
                 bvid: "BV1xx411c7mD".into(),
                 aid: 999,
@@ -718,6 +808,7 @@ mod tests {
             &submit_req,
             BilibiliCheckpoint::VideoUploaded {
                 filename: "vid_key".into(),
+                cid: 7,
                 cover_url: None,
             },
             &mut hooks,
@@ -732,6 +823,7 @@ mod tests {
             cp,
             BilibiliCheckpoint::Unconfirmed {
                 filename: "vid_key".into(),
+                cid: 7,
                 cover_url: None
             }
         );
