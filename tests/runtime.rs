@@ -1679,9 +1679,11 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
     let preupload_hits = Arc::new(AtomicUsize::new(0));
     let cover_hits = Arc::new(AtomicUsize::new(0));
     let draft_hits = Arc::new(AtomicUsize::new(0));
+    let first_page_hits = Arc::new(AtomicUsize::new(0));
     let pre_h = Arc::clone(&preupload_hits);
     let cov_h = Arc::clone(&cover_hits);
     let draft_h = Arc::clone(&draft_hits);
+    let first_page_h = Arc::clone(&first_page_hits);
 
     let server = MockServer::start(Arc::new(move |req, base_url| {
         if req.method == "GET" && req.target.starts_with("/x/space/myinfo") {
@@ -1733,7 +1735,18 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
         if req.method == "POST" && req.target.starts_with("/x/vu/web/add/v3") {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             if body["title"] == "Fallback draft" {
-                return MockReply::json(200, "OK", r#"{"code":21583,"message":"test rejection"}"#);
+                return MockReply::json(
+                    400,
+                    "Bad Request",
+                    r#"{"code":21583,"message":"test rejection"}"#,
+                );
+            }
+            if body["title"] == "Unconfirmed publication" {
+                return MockReply::json(
+                    500,
+                    "Internal Server Error",
+                    r#"{"code":21583,"message":"test rejection"}"#,
+                );
             }
             assert_ne!(body["title"], "Explicit draft");
             return MockReply::json(
@@ -1755,6 +1768,15 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
             return MockReply::json(200, "OK", r#"{"code":0,"message":"OK"}"#);
         }
         if req.method == "GET" && req.target.starts_with("/x/vupre/web/draft/list") {
+            if req.target.contains("pn=1") {
+                let drafts = if first_page_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Vec::new()
+                } else {
+                    (100..120).map(|id| json!({"id":id,"cid":id})).collect()
+                };
+                return MockReply::json(200, "OK", json!({"code":0,"data":drafts}).to_string());
+            }
+            assert!(req.target.contains("pn=2"));
             return MockReply::json(
                 200,
                 "OK",
@@ -1949,5 +1971,14 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
     let id = fallback["job_id"].as_str().unwrap();
     let retry = env.run_with_env(&["jobs", "retry", id, "--json"], &bili_env_refs);
     assert!(!retry.status.success());
+
+    let mut args = draft_args.to_vec();
+    args.extend(["--title", "Unconfirmed publication"]);
+    let unconfirmed = env.run_with_env(&args, &bili_env_refs);
+    assert!(!unconfirmed.status.success());
+    let unconfirmed = parse_single_json(&unconfirmed.stdout);
+    assert_eq!(unconfirmed["job"]["creation"]["state"], "unconfirmed");
+    assert!(unconfirmed.get("draft_id").is_none());
+    assert_eq!(first_page_hits.load(Ordering::SeqCst), 3);
     assert_eq!(draft_hits.load(Ordering::SeqCst), 2);
 }

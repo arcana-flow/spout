@@ -507,6 +507,16 @@ impl BilibiliClient {
             }
         };
 
+        if hooks.is_cancelled() {
+            let checkpoint = BilibiliCheckpoint::VideoUploaded {
+                filename,
+                cid,
+                cover_url,
+            };
+            let _ = hooks.checkpoint(&checkpoint);
+            return BilibiliOutcome::Cancelled { checkpoint };
+        }
+
         let draft_error = |error: String| match &submission_error {
             Some(submission) => format!("{submission}. Draft save failed: {error}"),
             None => format!("Bilibili draft save failed: {error}"),
@@ -840,6 +850,53 @@ mod tests {
                 studio_url: "https://member.bilibili.com/platform/upload-manager/article".into(),
             }
         );
+    }
+
+    #[test]
+    fn cancellation_during_rejected_submission_skips_draft() {
+        use std::sync::atomic::AtomicBool;
+
+        struct CancellationHook(Arc<AtomicBool>);
+
+        impl BilibiliHooks for CancellationHook {
+            fn is_cancelled(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let server_cancelled = Arc::clone(&cancelled);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, target, _) = read_req(&mut stream);
+            assert!(target.starts_with("/x/vu/web/add/v3"));
+            server_cancelled.store(true, Ordering::SeqCst);
+            let body = r#"{"code":21583,"message":"test rejection"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        });
+
+        let client = BilibiliClient::with_base_urls(None, &base_url, &base_url, &base_url).unwrap();
+        let submit = test_submit(PathBuf::from("test.mp4"), None);
+        let checkpoint = BilibiliCheckpoint::VideoUploaded {
+            filename: "vid_key".into(),
+            cid: 7,
+            cover_url: None,
+        };
+        let result = client.upload(
+            &test_creds(),
+            &submit,
+            checkpoint.clone(),
+            &mut CancellationHook(cancelled),
+        );
+        server.join().unwrap();
+        assert_eq!(result, BilibiliOutcome::Cancelled { checkpoint });
     }
 
     #[test]

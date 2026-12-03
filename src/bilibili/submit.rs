@@ -515,10 +515,24 @@ fn send_bcut_submit(
     read_submit_response(resp)
 }
 
-fn read_submit_response(resp: reqwest::blocking::Response) -> std::result::Result<Value, String> {
-    resp.error_for_status()
-        .and_then(reqwest::blocking::Response::json::<Value>)
-        .map_err(|err| err.without_url().to_string())
+pub(super) fn read_submit_response(
+    resp: reqwest::blocking::Response,
+) -> std::result::Result<Value, String> {
+    let status = resp.status();
+    if status.is_success() {
+        return resp.json().map_err(|err| err.without_url().to_string());
+    }
+    // A structured client error can definitively reject the write. A timeout
+    // or server error can occur after Bilibili has already accepted it.
+    if status.is_client_error()
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        && let Ok(body) = resp.json::<Value>()
+        && body["code"].as_i64().is_some_and(|code| code != 0)
+        && body["message"].is_string()
+    {
+        return Ok(body);
+    }
+    Err(format!("unexpected HTTP status {status}"))
 }
 
 fn parse_submit_response(val: &Value) -> SubmitResponse {
