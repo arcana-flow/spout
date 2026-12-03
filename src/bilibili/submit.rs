@@ -204,11 +204,17 @@ pub fn validate_submit(
         }
     }
     if let Some(extra) = &submit.extra_fields {
-        let payload = archive_fields(submit, "", None);
+        let payload = archive_fields(submit, "", None, None);
         for key in extra.keys() {
             if matches!(
                 key.as_str(),
-                "tid_v2" | "upower_level_id" | "upower_mode" | "preview" | "csrf" | "id"
+                "tid_v2"
+                    | "upower_level_id"
+                    | "upower_mode"
+                    | "preview"
+                    | "csrf"
+                    | "id"
+                    | "has_chapter"
             ) || payload.get(key).is_some()
             {
                 return Err(BilibiliError::Validation(format!(
@@ -294,9 +300,10 @@ pub fn cover_up(
 pub fn build_archive_payload(
     submit: &BilibiliSubmit,
     video_filename: &str,
+    cid: Option<u64>,
     cover_url: Option<&str>,
 ) -> Value {
-    let mut payload = archive_fields(submit, video_filename, cover_url);
+    let mut payload = archive_fields(submit, video_filename, cid, cover_url);
     if let Some(extra) = &submit.extra_fields {
         let fields = payload
             .as_object_mut()
@@ -310,7 +317,12 @@ pub fn build_archive_payload(
     payload
 }
 
-fn archive_fields(submit: &BilibiliSubmit, video_filename: &str, cover_url: Option<&str>) -> Value {
+fn archive_fields(
+    submit: &BilibiliSubmit,
+    video_filename: &str,
+    cid: Option<u64>,
+    cover_url: Option<&str>,
+) -> Value {
     let (copyright, source) = match &submit.copyright {
         Copyright::Original => (1u8, String::new()),
         Copyright::Reprint { source } => (2u8, source.clone()),
@@ -333,7 +345,7 @@ fn archive_fields(submit: &BilibiliSubmit, video_filename: &str, cover_url: Opti
         title: part_title,
         filename: video_filename.to_string(),
         desc: String::new(),
-        cid: None,
+        cid,
     }];
     let is_only_self = match submit.visibility {
         Visibility::Private => Some(1u8),
@@ -364,6 +376,9 @@ fn archive_fields(submit: &BilibiliSubmit, video_filename: &str, cover_url: Opti
         "up_close_danmu": submit.up_close_danmu,
     });
 
+    if submit.chapters.is_some() {
+        payload["has_chapter"] = json!(true);
+    }
     if let Some(charging) = &submit.charging {
         payload["upower_level_id"] = json!(charging.tier_id);
         payload["upower_mode"] = json!(0);
@@ -388,9 +403,11 @@ pub fn submit_archive(
     creds: &BilibiliCredentials,
     submit: &BilibiliSubmit,
     video_filename: &str,
+    cid: u64,
     cover_url: Option<&str>,
 ) -> SubmitResponse {
-    let payload = build_archive_payload(submit, video_filename, cover_url);
+    let cid = (submit.submit_api == SubmitApi::Web).then_some(cid);
+    let payload = build_archive_payload(submit, video_filename, cid, cover_url);
     let send_res = match submit.submit_api {
         SubmitApi::Web => send_web_submit(client, member_base, creds, &payload),
         SubmitApi::App => send_app_submit(client, member_base, creds, &payload),
@@ -676,14 +693,14 @@ mod tests {
 
         assert!(validate_submit(&submit, &sample_creds(false), 1_700_000_000).is_err());
         assert_eq!(
-            build_archive_payload(&submit, "video", None)["is_only_self"],
+            build_archive_payload(&submit, "video", None, None)["is_only_self"],
             1
         );
 
         submit.extra_fields = Some(HashMap::from([("custom".into(), json!(true))]));
         assert!(validate_submit(&submit, &sample_creds(false), 1_700_000_000).is_ok());
         assert_eq!(
-            build_archive_payload(&submit, "video", None)["custom"],
+            build_archive_payload(&submit, "video", None, None)["custom"],
             true
         );
     }
@@ -699,7 +716,7 @@ mod tests {
                 video_duration_secs: 60,
             }),
         });
-        let payload = build_archive_payload(&submit, "video", None);
+        let payload = build_archive_payload(&submit, "video", None, None);
         assert_eq!(payload["charging_pay"], 1);
         assert_eq!(payload["upower_level_id"], "1456895664209634232");
         assert_eq!(payload["upower_mode"], 0);
@@ -717,7 +734,10 @@ mod tests {
         let max = u64::from(u32::MAX);
         submit.publish_at = Some(max);
         assert!(validate_submit(&submit, &creds, now).is_ok());
-        assert_eq!(build_archive_payload(&submit, "video", None)["dtime"], max);
+        assert_eq!(
+            build_archive_payload(&submit, "video", None, None)["dtime"],
+            max
+        );
 
         submit.publish_at = Some(max + 1);
         assert!(validate_submit(&submit, &creds, now).is_err());

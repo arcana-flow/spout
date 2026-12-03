@@ -485,6 +485,7 @@ impl BilibiliClient {
                 creds,
                 submit_req,
                 &filename,
+                cid,
                 cover_url.as_deref(),
             ) {
                 submit::SubmitResponse::Accepted { bvid, aid } => {
@@ -764,6 +765,11 @@ mod tests {
                     }
                 } else if target.starts_with("/x/vu/web/add/v3") {
                     assert_eq!(chapter_hits, 2);
+                    let payload: serde_json::Value = serde_json::from_str(&request_body).unwrap();
+                    assert_eq!(payload["videos"][0]["filename"], "vid_key");
+                    assert_eq!(payload["videos"][0]["cid"], 7);
+                    assert_eq!(payload["has_chapter"], true);
+                    assert!(payload["videos"][0].get("pre_command").is_none());
                     (
                         "200 OK",
                         r#"{"code":0,"data":{"bvid":"BV1xx411c7mD","aid":999}}"#.to_string(),

@@ -34,8 +34,7 @@ pub(super) fn save(
             };
         }
     };
-    let mut payload = submit::build_archive_payload(submit, filename, cover_url);
-    payload["videos"][0]["cid"] = cid.into();
+    let mut payload = submit::build_archive_payload(submit, filename, Some(cid), cover_url);
     payload["csrf"] = csrf.into();
     let response = client
         .post(format!("{base}/x/vupre/web/draft/add"))

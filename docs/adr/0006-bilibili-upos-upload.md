@@ -44,7 +44,7 @@ The CLI accepts a chapter timeline through `--chapters-file`. Each line provides
 
 The Rust library accepts chapter intervals and the caller's video duration through `BilibiliSubmit::chapters`. Both entry points require the Web submission API and validate the chapter editor's count, title length, and duration limits before transferring media.
 
-Spout saves the uploaded filename and CID after UPOS completes, then writes any requested chapters before submitting the archive. A chapter write failure stops the job before archive submission. Retrying uses the saved CID and completed UPOS object.
+Spout saves the uploaded filename and CID after UPOS completes, then writes any requested chapters before submitting the archive. A trace of the Bilibili Web form confirmed that the submission includes the same CID in `videos[0].cid` and a top-level `has_chapter: true` when chapters were saved. A chapter write failure stops the job before archive submission. Retrying uses the saved CID and completed UPOS object.
 
 ## Checkpoints, Cover Failure, and Rate Limiting
 

@@ -1759,6 +1759,7 @@ fn bilibili_cookie_login_upload_cover_failure_and_retry() {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             assert_eq!(body["videos"][0]["cid"], 11);
             assert_eq!(body["videos"][0]["filename"], "bili_obj_1");
+            assert!(body["videos"][0].get("pre_command").is_none());
             if body["title"] == "Explicit draft" {
                 assert_eq!(body["charging_pay"], 1);
                 assert_eq!(body["upower_level_id"], "1456895664209634232");
