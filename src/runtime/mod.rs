@@ -656,6 +656,11 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
     if args.platform == Platform::Bilibili {
         return handle_bilibili_upload(args, json_mode);
     }
+    if args.chapters_file.is_some() {
+        return Err(RuntimeError::InvalidInput(
+            "--chapters-file requires --platform bilibili".into(),
+        ));
+    }
     if args.platform != Platform::YouTube {
         return Err(RuntimeError::InvalidInput(
             "unsupported upload platform".to_string(),
@@ -825,6 +830,47 @@ fn handle_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeE
     }
 }
 
+fn load_bilibili_chapters(
+    path: &std::path::Path,
+    video: &std::path::Path,
+) -> Result<crate::bilibili::BilibiliChapters, RuntimeError> {
+    let timeline = std::fs::read_to_string(path).map_err(|err| {
+        RuntimeError::InvalidInput(format!(
+            "could not read chapter timeline {}: {err}",
+            path.display()
+        ))
+    })?;
+    let probe = ProcessCommand::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            "-i",
+        ])
+        .arg(video)
+        .output()
+        .map_err(|err| {
+            RuntimeError::InvalidInput(format!("--chapters-file requires ffprobe: {err}"))
+        })?;
+    let duration = String::from_utf8_lossy(&probe.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|duration| duration.is_finite() && *duration > 0.0 && *duration < u64::MAX as f64)
+        .filter(|_| probe.status.success())
+        .ok_or_else(|| {
+            RuntimeError::InvalidInput(format!(
+                "ffprobe could not determine video duration: {}",
+                String::from_utf8_lossy(&probe.stderr).trim()
+            ))
+        })?;
+    crate::bilibili::parse_chapter_timeline(&timeline, duration.floor() as u64)
+        .map_err(|err| RuntimeError::InvalidInput(err.to_string()))
+}
+
 fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode, RuntimeError> {
     if args.api {
         return Err(RuntimeError::InvalidInput(
@@ -885,6 +931,20 @@ fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode,
             .map_err(RuntimeError::InvalidInput)?,
         None => SubmitApi::Web,
     };
+    let chapters = match &args.chapters_file {
+        Some(path) => {
+            if submit_api != SubmitApi::Web {
+                return Err(RuntimeError::InvalidInput(
+                    "--chapters-file requires --submit-api web".into(),
+                ));
+            }
+            Some(load_bilibili_chapters(
+                path,
+                &snapshots.video.canonical_path,
+            )?)
+        }
+        None => None,
+    };
     let extra_fields = match args.extra_fields.as_deref() {
         Some(raw) => Some(serde_json::from_str(raw).map_err(|e| {
             RuntimeError::InvalidInput(format!("invalid JSON for --extra-fields: {e}"))
@@ -924,6 +984,7 @@ fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode,
         up_close_reply: args.up_close_reply,
         up_close_danmu: args.up_close_danmu,
         extra_fields: extra_fields.clone(),
+        chapters: chapters.clone(),
         line,
         limit: args.limit,
         chunk_size: args.chunk_size,
@@ -961,6 +1022,7 @@ fn handle_bilibili_upload(args: UploadArgs, json_mode: bool) -> Result<ExitCode,
             up_close_reply: args.up_close_reply,
             up_close_danmu: args.up_close_danmu,
             extra_fields,
+            chapters,
             line,
             limit: args.limit,
             chunk_size: args.chunk_size,

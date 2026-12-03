@@ -259,6 +259,10 @@ pub struct UploadArgs {
     #[arg(long = "up-close-danmu")]
     pub up_close_danmu: bool,
 
+    /// Bilibili chapter timeline file, one timestamp and title per line (requires ffprobe).
+    #[arg(long, value_name = "PATH")]
+    pub chapters_file: Option<PathBuf>,
+
     /// Extra JSON fields merged into Bilibili submission payload.
     #[arg(long = "extra-fields", value_name = "JSON")]
     pub extra_fields: Option<String>,
@@ -740,6 +744,7 @@ mod tests {
                 up_close_reply: false,
                 up_close_danmu: false,
                 extra_fields: None,
+                chapters_file: None,
                 line: None,
                 limit: 3,
                 chunk_size: None,
@@ -808,6 +813,7 @@ mod tests {
                 up_close_reply: false,
                 up_close_danmu: false,
                 extra_fields: None,
+                chapters_file: None,
                 line: None,
                 limit: 3,
                 chunk_size: None,

@@ -113,6 +113,7 @@ pub struct BilibiliSubmit {
     pub up_close_reply: bool,
     pub up_close_danmu: bool,
     pub extra_fields: Option<HashMap<String, Value>>,
+    pub chapters: Option<super::BilibiliChapters>,
     pub line: UploadLine,
     pub limit: usize,
     pub chunk_size: Option<usize>,
@@ -133,6 +134,14 @@ pub fn validate_submit(
     creds: &BilibiliCredentials,
     now_secs: u64,
 ) -> Result<()> {
+    if let Some(chapters) = &submit.chapters {
+        if submit.submit_api != SubmitApi::Web {
+            return Err(BilibiliError::Validation(
+                "Bilibili chapters require the Web submission API".to_string(),
+            ));
+        }
+        chapters.validate()?;
+    }
     if submit.visibility == Visibility::Unlisted {
         return Err(BilibiliError::Validation(
             "Bilibili does not support 'unlisted' visibility; use 'private' or 'public'"
@@ -560,6 +569,7 @@ mod tests {
             up_close_reply: false,
             up_close_danmu: false,
             extra_fields: None,
+            chapters: None,
             line: UploadLine::Auto,
             limit: 3,
             chunk_size: None,
